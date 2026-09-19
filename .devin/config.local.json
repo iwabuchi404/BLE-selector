@@ -1,0 +1,33 @@
+{
+  "permissions": {
+    "allow": [
+      "Exec(Select-Object)",
+      "Exec(python)",
+      "Exec(where winget)",
+      "Exec(winget install)",
+      "Exec(nrfutil)",
+      "Exec(Get-PSDrive)",
+      "Exec(Write-Output)",
+      "Exec(Get-ChildItem)",
+      "Exec(C:\\ncs\\downloads\\ncs-toolchain-x86_64-windows-dcbdc366a1.tar.gz-part)",
+      "Exec(Get-Content)",
+      "Exec(.)",
+      "Exec(west build)",
+      "Exec($p.Open())",
+      "Exec(New-Object)",
+      "Exec(8000)",
+      "Exec(20000)",
+      "Exec(D:\\work\\BLE-selector\\build\\central_min\\central_min\\zephyr\\.config)",
+      "Exec(25000)",
+      "Exec(Move-Item)",
+      "Exec(90000)",
+      "Exec(Start-Sleep)",
+      "Exec([System.IO.Ports.SerialPort]::GetPortNames())",
+      "Exec(})",
+      "Exec($true)",
+      "Exec($p.BytesToRead)",
+      "Exec($p.Close())",
+      "Exec(Get-Command mode)"
+    ]
+  }
+}

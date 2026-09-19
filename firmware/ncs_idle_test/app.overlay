@@ -1,0 +1,41 @@
+/ {
+	/* Disable IMU power regulator to reduce power consumption */
+	lsm6ds3tr-c-en {
+		/delete-property/ regulator-boot-on;
+		status = "disabled";
+	};
+
+	/* Disable microphone power regulator */
+	msm261d3526hicpm-c-en {
+		status = "disabled";
+	};
+};
+
+/* Disable QSPI NOR flash (wrong JEDEC id, may cause power drain) */
+&qspi {
+	status = "disabled";
+};
+
+/* Disable I2C0 (IMU bus, not needed for idle test) */
+&i2c0 {
+	status = "disabled";
+};
+
+/* Disable I2C1 */
+&i2c1 {
+	status = "disabled";
+};
+
+/* Disable SPI */
+&spi2 {
+	status = "disabled";
+};
+
+/* Disable PWM */
+&pwm0 {
+	status = "disabled";
+};
+
+/* Enable DCDC on HV regulator (REG0) - may not be set by default */
+/* REG0 (HV) does not support regulator-initial-mode in NCS 3.4 binding */
+/* DCDC on REG1 is already set in xiao_ble_common.dtsi */
