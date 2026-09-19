@@ -12,6 +12,8 @@
 #include <Adafruit_TinyUSB.h>
 #include <bluefruit.h>
 #include "utility/bonding.h"
+#include <Adafruit_LittleFS.h>
+#include <InternalFileSystem.h>
 
 // --- Central (inputs) ---
 // ライブラリインスタンスはPOP専用に1個だけ使う。
@@ -173,13 +175,18 @@ static bool pen_match(const uint8_t* addr)
   return false;
 }
 
-static void pen_add(const uint8_t* addr)
+static void pen_add_ex(const uint8_t* addr, uint32_t duration_ms)
 {
   memcpy(pen_box[pen_head].addr, addr, 6);
-  pen_box[pen_head].until = millis() + 60000;
+  pen_box[pen_head].until = millis() + duration_ms;
   pen_box[pen_head].used = true;
   pen_head = (pen_head + 1) % 2;
-  Serial.println("Penalty box: ignoring addr for 60s");
+  Serial.printf("Penalty box: ignoring addr for %lus\n", duration_ms / 1000);
+}
+
+static void pen_add(const uint8_t* addr)
+{
+  pen_add_ex(addr, 60000);
 }
 // 遅延ペアリング用（directed接続で自動暗号化が来ない場合の一度だけ要求）
 static uint16_t pending_pair_handle = BLE_CONN_HANDLE_INVALID;
@@ -205,7 +212,10 @@ static bool requestPairingRaw(uint16_t conn_handle, uint8_t lesc)
   params.min_key_size = 7;
   params.max_key_size = 16;
   params.kdist_own.enc = 1;
-  params.kdist_own.id = 1;
+  // ThinkBook(lesc=0)実験：identity(IRK)を配布しない。
+  // キーボードが我々をresolving listに登録し、staticアドレスのCONNECT_INDを
+  // 解決失敗で落としている可能性の切り分け
+  params.kdist_own.id = (lesc == 0) ? 0 : 1;
   params.kdist_peer.enc = 1;
   params.kdist_peer.id = 1;
   uint32_t err = sd_ble_gap_authenticate(conn_handle, &params);
@@ -222,6 +232,20 @@ static uint32_t pending_classify_deadline = 0;
 // initiatorタイムアウト用（connect要求が成立しない場合の取消）
 static bool connect_req_pending = false;
 static uint32_t connect_req_deadline = 0;
+// 接続直後のスキャン再開遅延（新規リンクの最初のアンカーに電波時間を譲る）
+static uint32_t scan_resume_at = 0;
+
+// 同一peerへの重複接続を防ぐ：接続要求中または確立中のスロットをアドレスで検索
+static bool addr_busy(const uint8_t* addr)
+{
+  if (connect_req_pending && pending_target_valid &&
+      memcmp(pending_target_addr, addr, 6) == 0) return true;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID &&
+        memcmp(inputs[i].addr, addr, 6) == 0) return true;
+  }
+  return false;
+}
 
 // セッション内アドレス学習（directed広告のkind解決用。RPAは15分程度有効なのでPoC範囲で実用）
 struct SeenDev {
@@ -252,6 +276,55 @@ static InputKind seen_lookup(const uint8_t* addr)
     }
   }
   return KIND_UNKNOWN;
+}
+
+// unknown-HID広告のbond照合ネガティブキャッシュ（広告ごとのflash参照を抑制）
+struct NBadDev { uint8_t addr[6]; uint32_t until; bool used; };
+static NBadDev nbad[4];
+static uint8_t nbad_head = 0;
+
+static bool nbad_match(const uint8_t* addr)
+{
+  for (uint8_t i = 0; i < 4; i++) {
+    if (nbad[i].used && memcmp(nbad[i].addr, addr, 6) == 0 &&
+        (int32_t)(millis() - nbad[i].until) < 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void nbad_add(const uint8_t* addr)
+{
+  memcpy(nbad[nbad_head].addr, addr, 6);
+  nbad[nbad_head].until = millis() + 60000;
+  nbad[nbad_head].used = true;
+  nbad_head = (nbad_head + 1) % 4;
+}
+
+// bondファイルからデバイス名を取得（PUBLIC/RANDOM_STATICのみ。ファイル名直参照）
+// レイアウト: [len|key][len|name][len|cccd]
+static bool bond_lookup_name(uint8_t addr_type, const uint8_t* addr, char* out, uint8_t outlen)
+{
+  if (addr_type != BLE_GAP_ADDR_TYPE_PUBLIC &&
+      addr_type != BLE_GAP_ADDR_TYPE_RANDOM_STATIC) return false;
+  char fname[64];
+  snprintf(fname, sizeof(fname), BOND_FNAME_CNTR,
+           addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+  Adafruit_LittleFS_Namespace::File file(InternalFS);
+  if (!file.open(fname, Adafruit_LittleFS_Namespace::FILE_O_READ)) return false;
+  int keylen = file.read();
+  if (keylen <= 0) { file.close(); return false; }
+  file.seek(keylen + file.position());
+  int nlen = file.read();
+  bool ok = false;
+  if (nlen > 0 && nlen <= (int)outlen) {
+    file.read((uint8_t*)out, nlen);
+    out[nlen - 1] = 0;  // nameはNUL込みで保存されている
+    ok = true;
+  }
+  file.close();
+  return ok;
 }
 
 // ADV名から機種判定（"POP" / "RAPOO" / "ThinkBook"）
@@ -356,6 +429,13 @@ void setup()
 
   Bluefruit.begin(1, 3);  // 1 Peripheral + 3 Central
   Serial.println("BOOT 2: after begin");
+  {
+    ble_gap_addr_t self = Bluefruit.getAddr();
+    Serial.printf("Self addr: %02X:%02X:%02X:%02X:%02X:%02X type=%d\n",
+                  self.addr[5], self.addr[4], self.addr[3],
+                  self.addr[2], self.addr[1], self.addr[0],
+                  (int)self.addr_type);
+  }
 
 
   // MT750S用WinOffset互換（接続開始前に設定）
@@ -471,13 +551,28 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
     if (report->type.connectable != 0 && len <= 2)
     {
       uint8_t* addr = report->peer_addr.addr;
-      if (pen_match(addr)) {
+      // directed広告の宛先確認：他者宛てへの接続は0x3E即死するため接続しない
+      if (report->type.directed)
+      {
+        ble_gap_addr_t self = Bluefruit.getAddr();
+        uint8_t* tgt = report->direct_addr.addr;
+        if (memcmp(tgt, self.addr, 6) != 0) {
+          Serial.printf("ADV directed %02X:%02X:%02X:%02X:%02X:%02X to %02X:%02X:%02X:%02X:%02X:%02X -> skip (not us)\n",
+                        addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+                        tgt[5], tgt[4], tgt[3], tgt[2], tgt[1], tgt[0]);
+          Bluefruit.Scanner.resume();
+          return;
+        }
+      }
+      if (pen_match(addr) || addr_busy(addr)) {
         Bluefruit.Scanner.resume();
         return;
       }
       InputKind k = seen_lookup(addr);
-      Serial.printf("ADV directed %02X:%02X:%02X:%02X:%02X:%02X kind=%d -> Connecting\n",
-                    addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], (int)k);
+      Serial.printf("ADV directed %02X:%02X:%02X:%02X:%02X:%02X kind=%d dir=%d ext=%d phy=%d/%d -> Connecting\n",
+                    addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], (int)k,
+                    (int)report->type.directed, (int)report->type.extended_pdu,
+                    (int)report->primary_phy, (int)report->secondary_phy);
       // 空きがあればpending UNKNOWNで接続（kindは後段で解決）
       pending_kind = k;
       pending_directed = true;
@@ -496,13 +591,38 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
   InputKind kind = classify_name(name);
   if (kind == KIND_UNKNOWN)
   {
-    // 未知HIDはログしてスルー（内訳特定用）
+    // 無名HIDはbonded機器の再接続広告の可能性。
+    // 学習テーブル→bondファイル名参照の順で既知機器か判定する
     uint8_t* addr = report->peer_addr.addr;
-    Serial.printf("ADV unknown-HID %02X:%02X:%02X:%02X:%02X:%02X RSSI=%d name=\"%s\"\n",
-                  addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
-                  report->rssi, name);
-    Bluefruit.Scanner.resume();
-    return;
+    kind = seen_lookup(addr);
+    if (kind == KIND_UNKNOWN && report->type.connectable != 0 &&
+        !nbad_match(addr))
+    {
+      char bname[32];
+      if (bond_lookup_name(report->peer_addr.addr_type, addr,
+                           bname, sizeof(bname)) &&
+          classify_name(bname) != KIND_UNKNOWN)
+      {
+        kind = classify_name(bname);
+        Serial.printf("ADV unknown-HID %02X:%02X:%02X:%02X:%02X:%02X bond name=\"%s\" kind=%d\n",
+                      addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+                      bname, (int)kind);
+      }
+      else
+      {
+        nbad_add(addr);
+      }
+    }
+    if (kind == KIND_UNKNOWN)
+    {
+      // 未知HIDはログしてスルー（内訳特定用）
+      Serial.printf("ADV unknown-HID %02X:%02X:%02X:%02X:%02X:%02X RSSI=%d name=\"%s\" ext=%d phy=%d/%d\n",
+                    addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+                    report->rssi, name, (int)report->type.extended_pdu,
+                    (int)report->primary_phy, (int)report->secondary_phy);
+      Bluefruit.Scanner.resume();
+      return;
+    }
   }
 
   InputDev* dev = dev_by_kind(kind);
@@ -513,10 +633,18 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
     return;
   }
 
+  // 0x3E連発抑制と同一peer重複接続の防止
+  if (pen_match(report->peer_addr.addr) || addr_busy(report->peer_addr.addr)) {
+    Bluefruit.Scanner.resume();
+    return;
+  }
+
   uint8_t* addr = report->peer_addr.addr;
-  Serial.printf("ADV %02X:%02X:%02X:%02X:%02X:%02X RSSI=%d name=\"%s\" kind=%d\n",
+  Serial.printf("ADV %02X:%02X:%02X:%02X:%02X:%02X RSSI=%d name=\"%s\" kind=%d atype=%d ext=%d phy=%d/%d st=%d\n",
                 addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
-                report->rssi, name, (int)kind);
+                report->rssi, name, (int)kind, (int)report->peer_addr.addr_type,
+                (int)report->type.extended_pdu, (int)report->primary_phy,
+                (int)report->secondary_phy, (int)report->type.status);
   Serial.println("-> Connecting");
   // 名前つき広告は学習テーブルに記録（directed再接続時の解決用）
   seen_learn(report->peer_addr.addr, kind);
@@ -541,13 +669,14 @@ void connect_callback(uint16_t conn_handle)
   // scan時にkindが判明しているはずだが、ここではhandleのみ保持し
   // 後続コールバックで解決する。簡易化のため未登録スロットへ割当）
   // bond済みリンクは自動暗号化を待つ（再ペアリングすると0x85失敗になる）。
-  // directedのみpair-firstを抑止する。conn->bonded()はstale bondで
-  // 真になることがあり、新規ペアリングを誤って抑止するため使わない
+  // conn->bonded()はstale bondでも真になり得るが、その場合は暗号化失敗後に
+  // 遅延ペアリング(3s)が救済するため、bondedなら広告経路を問わず待機する
   bool from_directed = pending_directed;
   pending_directed = false;
-  if (from_directed)
+  if (from_directed || conn->bonded())
   {
-    Serial.println("Input: directed, waiting for auto encryption...");
+    Serial.printf("Input: %s, waiting for auto encryption...\n",
+                  from_directed ? "directed" : "bonded");
     // 3秒待っても暗号化されなければ一度だけ要求する（遅延ペアリング）
     pending_pair_handle = conn_handle;
     pending_pair_deadline = millis() + 3000;
@@ -592,8 +721,9 @@ void connect_callback(uint16_t conn_handle)
     }
     // 今回の接続分を除いて判定：まだ未割当なら1台分空きありとみなす
     if (has_free) {
-      Serial.println("Resuming scan for 2nd device");
-      Bluefruit.Scanner.start(0);
+      // 新規リンクの最初のアンカーイベントとスキャンが競合しないよう遅延再開
+      Serial.println("Resuming scan for 2nd device (deferred)");
+      scan_resume_at = millis() + 800;
     }
   }
   // kind解決：scan時の名前判定を優先。pendingがなければprobe fallback
@@ -603,9 +733,8 @@ void connect_callback(uint16_t conn_handle)
       if (inputs[i].conn_handle == BLE_CONN_HANDLE_INVALID && inputs[i].kind == KIND_UNKNOWN) {
         inputs[i].conn_handle = conn_handle;
         inputs[i].from_directed = from_directed;
-        if (from_directed) {
-          memcpy(inputs[i].addr, pending_directed_addr, 6);
-        }
+        memcpy(inputs[i].addr,
+               from_directed ? pending_directed_addr : pending_target_addr, 6);
         if (pending_kind != KIND_UNKNOWN) {
           inputs[i].kind = pending_kind;
           Serial.printf("Slot kind from ADV name: %d\n", (int)pending_kind);
@@ -735,13 +864,13 @@ static void setup_link_by_kind(uint16_t conn_handle, InputKind kind, bool fresh,
     return;
   }
   // KB path (ThinkBook, raw HOGP).
-  // setupはpair_complete成功時に一本化する（secured時点では記録のみ）。
-  // 理由：fresh検出フラグの取りこぼしで既存扱いになり無音setupへ進む事故を防ぐ
+  // fresh pairing中（SMP進行中）はpair_complete成功までsetupを待つ。
+  // bonded再接続（SMP非実行でpair_completeが来ない経路）では即setupする。
   if (kind == KIND_KB)
   {
     if (dev) dev->kind = KIND_KB;
     kb_conn_handle = conn_handle;
-    if (!do_setup)
+    if (!do_setup && fresh)
     {
       Serial.println("KB: secured, waiting for pair-complete to set up...");
       return;
@@ -1574,9 +1703,10 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
   if (mt_quirk_watch_handle == conn_handle) mt_quirk_watch_handle = BLE_CONN_HANDLE_INVALID;
   InputDev* dev = dev_by_handle(conn_handle);
   if (dev) {
-    // directed経由で即死（0x3e）した場合は他者宛ての誤接続としてペナルティ
-    if (dev->from_directed && reason == 0x3E) {
-      pen_add(dev->addr);
+    // 接続確立失敗(0x3e)の連続リトライがpeerの再接続窓を潰すのを防ぐバックオフ。
+    // directed(他者宛て誤接続の可能性)は長め、undirectedは短めにして再接続チャンスを残す
+    if (reason == 0x3E) {
+      pen_add_ex(dev->addr, dev->from_directed ? 60000 : 5000);
     }
     dev->from_directed = false;
     // 切断時リリース：リンク断でPC側に残るstuckキー／ボタンを解除する
@@ -1667,6 +1797,12 @@ void loop()
     {
       Serial.println("Deferred classify: gone/unsecured, skipped");
     }
+  }
+
+  // 遅延スキャン再開（接続直後のアンカー確立を優先するため）
+  if (scan_resume_at && (int32_t)(millis() - scan_resume_at) >= 0) {
+    scan_resume_at = 0;
+    Bluefruit.Scanner.start(0);
   }
 
   // initiatorタイムアウト：connect要求が6秒経っても接続callbackが来ない場合は取消

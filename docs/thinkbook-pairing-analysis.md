@@ -75,3 +75,41 @@
   （NO_MEM／INVALID_STATE／TIMEOUTで原因切り分け）
 - 同時認証の直列化ゲート（進行中は遅延）、SEC_PARAMS_REQUESTのログ出力を追加
 - `pending_pair`単一スロット問題は再延期方式で回避（上書きロストなし）
+
+## 解決（2026-09-20）：根本原因はidentity(IRK)配布
+
+実機検証でbonded再接続が動作することを確認。根本原因と修正の内訳：
+
+### 根本原因
+
+1. **0x3E（接続確立失敗）の原因＝identity配布**：ペアリング時に
+   `kdist_own.id=1`で我々のIRK+アドレスを配布していたため、ThinkBookは我々を
+   resolving listに登録。再接続時のCONNECT_IND（staticアドレス）を解決失敗で
+   落としていたと推定。`lesc=0`（ThinkBook）時に`kdist_own.id=0`へ変更し、
+   fresh pair後のoff/on再接続が成功（2回連続確認、キー中継も正常）
+2. **err=8は症状でなく副作用**：bondファイル存在時、`BLE_GAP_EVT_CONNECTED`で
+   ライブラリが`sd_ble_gap_encrypt`を自動発火。後続の`authenticate`はINVALID_STATEを返す
+3. **do_setupゲートのリグレッション**：bonded再接続では`AUTH_STATUS`が来ないため
+   pair-complete待機で沈黙→peerタイムアウト。`conn->bonded()`なら広告経路を問わず
+   自動暗号化を待機するよう修正し、secured時に即setup実行へ復帰
+
+### 補助修正
+
+- 無名HID広告のbond照合（`bond_lookup_name`でファイル名→機種名を逆引き）＋負キャッシュ
+- 同一peerへの重複接続防止（`addr_busy`）と0x3Eバックオフ（undirected 5s / directed 60s）
+- 接続直後のスキャン再開を800ms遅延（新規リンクのアンカー確立を優先）
+- 「directed」と判定していた広告は実際は`type.directed=0`の空undirected広告だった
+  （len<=2ヒューリスティックの誤判定。診断ログ`dir=`で判明）
+
+### bond「復活」の真相
+
+LittleFS削除不徹底ではなく、削除後の再接続でfresh pairingが成功してファイルが
+再作成されていただけ（`AUTH_STATUS 0x00`→`bond_save_keys`の正常経路）。
+ThinkBookはペアリング毎にrandom staticアドレスを更新するようで、bondファイルが
+複数identity分累積する（6件確認）。
+
+### 残件
+
+- POP/MT750Sの回帰確認（kdist変更はlesc=0のみに限定済み）
+- ch1（PC直結）とのチャンネル切替運用の確認
+- PC側bond（Peripheral側）の確認

@@ -32,7 +32,13 @@
       "Exec(ls)",
       "Exec(where arduino-cli)",
       "Exec(find)",
-      "Exec(git add)"
+      "Exec(git add)",
+      "Exec(/c/tools/arduino-cli/arduino-cli.exe compile)",
+      "Exec(C:\\tools\\arduino-cli\\arduino-cli.exe compile)",
+      "Exec(\"C:/tools/arduino-cli/arduino-cli.exe\" compile)",
+      "Exec(tasklist)",
+      "Exec(tail)",
+      "Exec(git commit)"
     ]
   }
 }
