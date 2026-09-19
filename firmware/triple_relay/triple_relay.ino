@@ -186,15 +186,16 @@ static uint16_t pairing_active_handle = BLE_CONN_HANDLE_INVALID;
 
 // requestPairing相当をraw err付きで実行。戻り値：true=開始成功
 // secured済みチェックは呼び出し側で行うこと
-static bool requestPairingRaw(uint16_t conn_handle)
+// lesc=0でレガシーペアリング限定要求（ThinkBook用。9/17成功時はlesc=0で成立）
+static bool requestPairingRaw(uint16_t conn_handle, uint8_t lesc)
 {
   BLEConnection* conn = Bluefruit.Connection(conn_handle);
   if (!conn) return false;
-  // ライブラリ既定と同一のsec params（Just Works, bond, LESC）
+  // ライブラリ既定と同一のsec params（Just Works, bond）
   ble_gap_sec_params_t params = {};
   params.bond = 1;
   params.mitm = 0;
-  params.lesc = 1;
+  params.lesc = lesc;
   params.keypress = 0;
   params.io_caps = BLE_GAP_IO_CAPS_NONE;
   params.oob = 0;
@@ -558,8 +559,10 @@ void connect_callback(uint16_t conn_handle)
     }
     else
     {
-      Serial.println("Input: Requesting pairing (pair-first)");
-      if (!requestPairingRaw(conn_handle))
+      // ThinkBookはレガシー限定要求（lesc=0）を試す。他はLESC
+      uint8_t lesc = (pending_kind == KIND_KB) ? 0 : 1;
+      Serial.printf("Input: Requesting pairing (pair-first, lesc=%u)\n", lesc);
+      if (!requestPairingRaw(conn_handle, lesc))
       {
         Serial.println("Input: pair request failed, retry in 2s");
         pending_pair_handle = conn_handle;
@@ -1730,7 +1733,9 @@ void loop()
       else
       {
         Serial.println("Delayed pairing: requesting now...");
-        if (!requestPairingRaw(h))
+        InputDev* dh = dev_by_handle(h);
+        uint8_t lesc = (dh && dh->kind == KIND_KB) ? 0 : 1;
+        if (!requestPairingRaw(h, lesc))
         {
           Serial.println("Delayed pairing: failed, retry in 2s");
           pending_pair_handle = h;
@@ -1842,6 +1847,27 @@ void loop()
       delay(100);
       Bluefruit.Scanner.start(0);
       Serial.println("Scanner restarted.");
+    }
+    else if (c == 't' || c == 'T')
+    {
+      // 手動ペアリング要求：未暗号化のCentralリンクに要求する
+      Serial.println("Serial 't': requesting pairing on unsecured links...");
+      for (uint8_t i = 0; i < 3; i++) {
+        if (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID) {
+          BLEConnection* cc = Bluefruit.Connection(inputs[i].conn_handle);
+          if (cc && cc->connected() && !cc->secured()) {
+            uint8_t lesc = (inputs[i].kind == KIND_KB) ? 0 : 1;
+            Serial.printf("  slot[%u]: requesting (lesc=%u)...\n", i, lesc);
+            if (!requestPairingRaw(inputs[i].conn_handle, lesc)) {
+              Serial.println("  request failed");
+            } else {
+              pairing_active_handle = inputs[i].conn_handle;
+            }
+          } else {
+            Serial.printf("  slot[%u]: secured/gone, skipped\n", i);
+          }
+        }
+      }
     }
   }
 
