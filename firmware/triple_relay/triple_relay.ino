@@ -150,6 +150,9 @@ static uint32_t pending_pop_redisc_deadline = 0;
 // directed経由の接続か（bond済み想定→pair-firstしない）
 static volatile bool pending_directed = false;
 static uint8_t pending_directed_addr[6] = {0,0,0,0,0,0};
+// initiator要求先（タイムアウト時のペナルティ用）
+static uint8_t pending_target_addr[6] = {0,0,0,0,0,0};
+static bool pending_target_valid = false;
 // directed誤接続ペナルティ（他者宛てリンクで0x3e即死したアドレスを60秒無視）
 struct PenAddr {
   uint8_t  addr[6] = {0,0,0,0,0,0};
@@ -323,7 +326,7 @@ static volatile uint32_t kb_unknown_rx_count  = 0;
 static uint16_t kb_hvx_log_count = 0;
 
 // --- Forward declarations (KB) ---
-void startKbHogpSetup(uint16_t conn_handle, bool fresh);
+void startKbHogpSetup(uint16_t conn_handle);
 void startKbReportMapRead(uint16_t conn_handle);
 void parseKbReportMap(void);
 void kbHandleHvx(uint16_t conn_handle, ble_gattc_evt_hvx_t* hvx);
@@ -479,6 +482,8 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
       pending_kind = k;
       pending_directed = true;
       memcpy(pending_directed_addr, addr, 6);
+      memcpy(pending_target_addr, addr, 6);
+      pending_target_valid = true;
       connect_req_pending = true;
       connect_req_deadline = millis() + 6000;
       Bluefruit.Central.connect(report);
@@ -516,6 +521,9 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
   // 名前つき広告は学習テーブルに記録（directed再接続時の解決用）
   seen_learn(report->peer_addr.addr, kind);
   pending_kind = kind;
+  pending_directed = false;  // 名前つきはgeneral扱い（stale残留防止）
+  memcpy(pending_target_addr, report->peer_addr.addr, 6);
+  pending_target_valid = true;
   connect_req_pending = true;
   connect_req_deadline = millis() + 6000;
   Bluefruit.Central.connect(report);
@@ -525,6 +533,7 @@ void connect_callback(uint16_t conn_handle)
 {
   BLEConnection* conn = Bluefruit.Connection(conn_handle);
   connect_req_pending = false;
+  pending_target_valid = false;
   Serial.printf("Input: Connected (bonded=%d secured=%d)\n",
                 conn->bonded() ? 1 : 0, conn->secured() ? 1 : 0);
 
@@ -669,13 +678,25 @@ void connection_secured_callback(uint16_t conn_handle)
     return;
   }
   Serial.printf("Kind from ADV name: %d (probe skipped)\n", (int)kind);
-  InputDev* dk = dev_by_handle(conn_handle);
-  setup_link_by_kind(conn_handle, kind, dk ? dk->fresh_pairing : false);
+  setup_link_by_kind(conn_handle, kind, is_fresh_pairing(conn_handle), false);
+}
+
+// kind別setup実行部。fresh判定は呼出側で確定させること。
+// 注意：dev->fresh_pairing（SEC_PARAMS由来）は取りこぼすため、
+// pairing_active_handle（手続き実行中）とのORで判定する
+static bool is_fresh_pairing(uint16_t conn_handle)
+{
+  InputDev* dev = dev_by_handle(conn_handle);
+  if (dev && dev->fresh_pairing) return true;
+  if (pairing_active_handle == conn_handle) return true;
+  return false;
 }
 
 // kind別setup実行部（secured即時・遅延分類・pair_complete遅延の共通本体）
-// fresh=trueの場合のみfresh待ち分岐とquirk armを行う
-static void setup_link_by_kind(uint16_t conn_handle, InputKind kind, bool fresh)
+// fresh=trueの場合のみfresh待ち分岐とquirk armを行う。
+// KBは do_setup=true の場合のみstartKbHogpSetupを実行する
+// （secured時点では記録のみ。pair_complete成功時に実行）
+static void setup_link_by_kind(uint16_t conn_handle, InputKind kind, bool fresh, bool do_setup)
 {
   InputDev* dev = dev_by_handle(conn_handle);
   if (dev) dev->fresh_pairing = false;
@@ -713,20 +734,21 @@ static void setup_link_by_kind(uint16_t conn_handle, InputKind kind, bool fresh)
     Serial.println("POP: Ready");
     return;
   }
-  // KB path (ThinkBook, raw HOGP)
+  // KB path (ThinkBook, raw HOGP).
+  // setupはpair_complete成功時に一本化する（secured時点では記録のみ）。
+  // 理由：fresh検出フラグの取りこぼしで既存扱いになり無音setupへ進む事故を防ぐ
   if (kind == KIND_KB)
   {
     if (dev) dev->kind = KIND_KB;
     kb_conn_handle = conn_handle;
-    if (fresh)
+    if (!do_setup)
     {
-      kb_fresh_pairing = true;
-      Serial.println("KB: fresh pairing, waiting for AUTH_STATUS...");
+      Serial.println("KB: secured, waiting for pair-complete to set up...");
       return;
     }
-    Serial.println("KB: starting HID discovery");
-    if (dev) dev->kind = KIND_KB;
-    startKbHogpSetup(conn_handle, fresh);
+    Serial.println("KB: setting up HID...");
+    if (fresh) kb_need_reconnect_after_cccd = true;
+    startKbHogpSetup(conn_handle);
     return;
   }
   // MT750S path
@@ -846,8 +868,9 @@ static void runDeferredSetup(uint16_t conn_handle)
     kind = probe_kind(conn_handle);
   }
   // 既存bondの再暗号化でkind確定済みならsecured側でsetup済みのため何もしない。
-  // kind未確定の場合のみprobe結果でsetupする
-  if (!was_fresh && dev && dev->kind != KIND_UNKNOWN) {
+  // kind未確定の場合のみprobe結果でsetupする。
+  // KBは除く（secured側ではsetupしないため、pair_complete成功時は必ずsetup）
+  if (!was_fresh && kind != KIND_KB && dev && dev->kind != KIND_UNKNOWN) {
     Serial.println("Deferred setup: already set up, skipped");
     return;
   }
@@ -856,7 +879,7 @@ static void runDeferredSetup(uint16_t conn_handle)
     if (kind == KIND_KB) kb_need_reconnect_after_cccd = true;
     if (kind == KIND_MT750S && dev) dev->need_reconnect_after_cccd = true;
   }
-  setup_link_by_kind(conn_handle, kind, was_fresh);
+  setup_link_by_kind(conn_handle, kind, was_fresh, true);
 }
 
 // SoftDeviceイベント（MT750S raw処理。handle一致でのみ動作）
@@ -1139,7 +1162,7 @@ void ble_event_callback(ble_evt_t* evt)
 // ThinkBookキーボードコア（keyboard_relay_v2実績移植、単一KB前提）
 // =========================================================================
 
-void startKbHogpSetup(uint16_t conn_handle, bool fresh)
+void startKbHogpSetup(uint16_t conn_handle)
 {
   Serial.println("KB: Starting HOGP setup (hardcoded handle mode)");
 
@@ -1183,14 +1206,6 @@ void startKbHogpSetup(uint16_t conn_handle, bool fresh)
   }
   kb_report_char_count = known_report_count;
   kb_report_map_handle = 51;
-
-  if (!fresh)
-  {
-    // 既存bond再接続の実験：GATTを一切発行せず自発通知を20秒待つ。
-    // update/readがpeerをwedgingさせている可能性の切り分け
-    Serial.println("KB: existing bond: NO GATT issued, waiting for spontaneous HVX (20s test)");
-    return;
-  }
 
   // ThinkBook既定2秒supervision timeout対策：10秒に延長（interval維持）
   ble_gap_conn_params_t params = {};
@@ -1646,7 +1661,7 @@ void loop()
       InputKind kind = probe_kind(h);
       InputDev* dev = dev_by_handle(h);
       if (dev) dev->kind = kind;
-      setup_link_by_kind(h, kind, dev ? dev->fresh_pairing : false);
+      setup_link_by_kind(h, kind, is_fresh_pairing(h), true);
     }
     else
     {
@@ -1660,6 +1675,12 @@ void loop()
   {
     connect_req_pending = false;
     Serial.println("Connect timeout: cancelling initiator...");
+    if (pending_target_valid) {
+      pen_add(pending_target_addr);
+      pending_target_valid = false;
+    }
+    pending_directed = false;
+    pending_kind = KIND_UNKNOWN;
     sd_ble_gap_connect_cancel();
     Bluefruit.Scanner.start(0);
   }

@@ -27,7 +27,12 @@
       "Exec($true)",
       "Exec($p.BytesToRead)",
       "Exec($p.Close())",
-      "Exec(Get-Command mode)"
+      "Exec(Get-Command mode)",
+      "Exec(grep)",
+      "Exec(ls)",
+      "Exec(where arduino-cli)",
+      "Exec(find)",
+      "Exec(git add)"
     ]
   }
 }
