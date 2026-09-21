@@ -70,21 +70,36 @@ class GxEPD2_213_Ext : public GxEPD2_213
 static GxEPD2_BW<GxEPD2_213_Ext, GxEPD2_213::HEIGHT> eink(
     GxEPD2_213_Ext(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST, PIN_EPD_BUSY));
 
-// 高速部分更新LUT（0x32でRAMへ書込。OTP系は触らない）
-// TP0A=8で実測155ms（標準15=265ms）。画質が薄い場合は値を上げる
-#define EPD_TP0A 8
-static uint8_t eink_lut[29] = {
+// 部分更新LUT（0x32でRAMへ書込。OTP系は触らない）
+// 高速パス: TP0A=8で実測155ms。後続の品質パスが描き直すため攻めた値も可(5-6で~110-125ms)
+// 品質パス: TP0A=15（GxEPD2標準相当、実測265ms）
+#define EPD_TP0A_FAST 8
+#define EPD_TP0A_STD  15
+static uint8_t eink_lut_fast[29] = {
   0x18,
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
   0x00, 0x00, 0x00, 0x00, 0x00,
-  EPD_TP0A, 0x01,
+  EPD_TP0A_FAST, 0x01,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+static uint8_t eink_lut_std[29] = {
+  0x18,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00,
+  EPD_TP0A_STD, 0x01,
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+// 更新モード
+#define EINK_FULL 0   // 全体リフレッシュ（ゴースト消去）
+#define EINK_FAST 1   // 高速partial（即フィードバック用）
+#define EINK_NORM 2   // 標準partial（品質パス用）
+
 static uint32_t eink_sig = 0xFFFFFFFF;    // 表示中の状態シグネチャ
 static uint32_t eink_dirty_since = 0;     // 変更検出時刻（0=dirtyなし）
+static uint32_t eink_settle_since = 0;    // 品質パス予約時刻（0=なし）
 static uint8_t  eink_partial_count = 0;   // 連続partial回数（定期的にfull clean）
-static bool     eink_enable = false;      // D7押下で起動時スキップ（デバッグ用）
+static bool     eink_enable = false;      // D9押下で起動時スキップ（デバッグ用）
 
 // ThinkBook用接続ハンドル（単一KB前提。inputs[KB]のミラー）
 static uint16_t kb_conn_handle = BLE_CONN_HANDLE_INVALID;
@@ -525,12 +540,13 @@ static void einkDrawStatus(void)
   }
 }
 
-// 画面更新実行。full=trueで全体リフレッシュ（ゴースト消去）
-static void einkUpdate(bool full)
+// 画面更新実行。mode=EINK_FULL/FAST/NORM
+static void einkUpdate(uint8_t mode)
 {
   uint32_t t0 = micros();
-  Serial.printf("EPD: %s update start\n", full ? "full" : "partial");
-  if (full)
+  static const char* names[] = { "full", "fast", "norm" };
+  Serial.printf("EPD: %s update start\n", names[mode]);
+  if (mode == EINK_FULL)
   {
     eink.setFullWindow();
     eink.firstPage();
@@ -539,16 +555,19 @@ static void einkUpdate(bool full)
   }
   else
   {
-    // partial modeへの初回突入時は_Init_Partが標準LUTを書くため、
-    // 更新直後に高速LUTを上書きして次回以降に効かせる
+    // partial modeへの初回突入時は_Init_Partが標準LUTを書く。
+    // 既にpartial mode中なら今回のモード用LUTに差し替えてから更新する
     bool entering = !eink.epd2.inPartialMode();
+    if (!entering)
+      eink.epd2.writeLut(mode == EINK_FAST ? eink_lut_fast : eink_lut_std, 29);
     eink.setPartialWindow(0, 0, eink.width(), eink.height());
     eink.firstPage();
     do { einkDrawStatus(); } while (eink.nextPage());
-    if (entering) eink.epd2.writeLut(eink_lut, sizeof(eink_lut));
+    // 突入時の更新は標準LUTで走ったので、次回用に高速LUTをステージ
+    if (entering) eink.epd2.writeLut(eink_lut_fast, 29);
     eink_partial_count++;
   }
-  Serial.printf("E-Ink %s update: %lu ms\n", full ? "full" : "partial",
+  Serial.printf("E-Ink %s update: %lu ms\n", names[mode],
                 (unsigned long)((micros() - t0) / 1000));
 }
 
@@ -635,7 +654,7 @@ void setup()
     Serial.println("EPD: init");
     eink.init(0);
     Serial.println("EPD: init done");
-    einkUpdate(true);
+    einkUpdate(EINK_FULL);
     Serial.println("EPD: first update done");
   }
   // SPI.begin()がD9(MISO)を掴むため、eink.init後にボタン用GPIOへ戻す
@@ -1848,22 +1867,34 @@ void pop_report_callback(hid_mouse_report_t* report)
 
 void loop()
 {
-  // E-Ink状態表示：接続状態の変化を検出し、300msのデバウンス後に更新。
-  // 30回のpartial毎に1回full refreshでゴーストを消す
+  // E-Ink状態表示：2段更新。
+  //   変化から100ms後 → 高速partial（即フィードバック、薄くてもよい）
+  //   さらに1.5秒無変化 → 標準partial（品質パス、ちゃんと描き直す）
+  //   品質パス30回毎 → full refresh（ゴースト消去）
   {
     uint32_t sig = einkComputeSig();
     if (sig != eink_sig)
     {
       eink_sig = sig;
       eink_dirty_since = millis();
+      eink_settle_since = 0;   // 変化が続く間は品質パスを仕切り直す
     }
-    if (eink_dirty_since && (int32_t)(millis() - eink_dirty_since) >= 300)
+    if (eink_dirty_since && (int32_t)(millis() - eink_dirty_since) >= 100)
     {
       eink_dirty_since = 0;
       if (eink_enable)
       {
+        einkUpdate(EINK_FAST);
+        eink_settle_since = millis();  // 品質パスを予約
+      }
+    }
+    if (eink_settle_since && (int32_t)(millis() - eink_settle_since) >= 1500)
+    {
+      eink_settle_since = 0;
+      if (eink_enable)
+      {
         eink_partial_count++;
-        einkUpdate(eink_partial_count >= 30);
+        einkUpdate(eink_partial_count >= 30 ? EINK_FULL : EINK_NORM);
       }
     }
   }
