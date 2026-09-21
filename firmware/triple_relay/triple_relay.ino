@@ -14,6 +14,9 @@
 #include "utility/bonding.h"
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
+#include <SPI.h>
+#include <GxEPD2_BW.h>
+#include <Fonts/FreeMonoBold9pt7b.h>
 
 // --- Central (inputs) ---
 // ライブラリインスタンスはPOP専用に1個だけ使う。
@@ -38,6 +41,50 @@ struct InputDev {
 
 static InputDev inputs[3];  // POP / MT750S / KB
 static uint16_t periph_conn_handle = BLE_CONN_HANDLE_INVALID;
+
+// =========================================================================
+// E-Ink status display (HINK-E0213A04 / IL3895 via SMPL_2021.7.22_V2 P4)
+//   BUSY->D0  RST->D1  DC->D2  CS->D7  CLK->D8(SCK)  MOSI->D10  BTN->D9
+// =========================================================================
+
+#define PIN_EPD_BUSY D0
+#define PIN_EPD_RST  D1
+#define PIN_EPD_DC   D2
+#define PIN_EPD_CS   D7
+#define PIN_BTN      D9   // PC再ペアリングボタン（E-InkはMISO未使用のためD9転用）
+
+// LUT書込み・partial mode確認のためprotectedメンバを公開
+class GxEPD2_213_Ext : public GxEPD2_213
+{
+  public:
+    GxEPD2_213_Ext(int16_t cs, int16_t dc, int16_t rst, int16_t busy)
+      : GxEPD2_213(cs, dc, rst, busy) {}
+    bool inPartialMode() { return _using_partial_mode; }
+    void writeLut(const uint8_t* lut, uint16_t len)
+    {
+      _writeCommand(0x32);
+      for (uint16_t i = 0; i < len; i++) _writeData(lut[i]);
+    }
+};
+
+static GxEPD2_BW<GxEPD2_213_Ext, GxEPD2_213::HEIGHT> eink(
+    GxEPD2_213_Ext(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST, PIN_EPD_BUSY));
+
+// 高速部分更新LUT（0x32でRAMへ書込。OTP系は触らない）
+// TP0A=8で実測155ms（標準15=265ms）。画質が薄い場合は値を上げる
+#define EPD_TP0A 8
+static uint8_t eink_lut[29] = {
+  0x18,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00,
+  EPD_TP0A, 0x01,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+static uint32_t eink_sig = 0xFFFFFFFF;    // 表示中の状態シグネチャ
+static uint32_t eink_dirty_since = 0;     // 変更検出時刻（0=dirtyなし）
+static uint8_t  eink_partial_count = 0;   // 連続partial回数（定期的にfull clean）
+static bool     eink_enable = false;      // D7押下で起動時スキップ（デバッグ用）
 
 // ThinkBook用接続ハンドル（単一KB前提。inputs[KB]のミラー）
 static uint16_t kb_conn_handle = BLE_CONN_HANDLE_INVALID;
@@ -437,6 +484,74 @@ KbReportChar* kbFindReportCharByValueHandle(uint16_t handle);
 KbReportIdInfo* kbFindReportIdInfo(uint8_t report_id);
 void kbDisconnectReset(void);
 
+// --- E-Ink表示 ---
+// 接続状態のシグネチャ（kind×接続有無×PCリンク）を計算。変化検出に使う
+static uint32_t einkComputeSig(void)
+{
+  uint32_t sig = (periph_conn_handle != BLE_CONN_HANDLE_INVALID) ? 1 : 0;
+  for (uint8_t i = 0; i < 3; i++)
+    sig = sig * 33 + (uint32_t)inputs[i].kind * 4 +
+          (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID ? 1 : 0);
+  return sig;
+}
+
+// 状態画面描画（横置き 250x122）
+static void einkDrawStatus(void)
+{
+  static const char* kind_name[] = { "----", "POP", "MT750S", "ThinkBook" };
+  eink.setRotation(1);
+  eink.setFont(&FreeMonoBold9pt7b);
+  eink.setTextColor(GxEPD_BLACK);
+  eink.fillScreen(GxEPD_WHITE);
+  eink.setCursor(4, 16);
+  eink.print("BLE SELECTOR");
+  eink.drawFastHLine(0, 24, eink.width(), GxEPD_BLACK);
+  for (uint8_t i = 0; i < 3; i++)
+  {
+    int y = 50 + i * 22;
+    bool conn = inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID;
+    if (conn) eink.fillCircle(12, y - 5, 4, GxEPD_BLACK);
+    else      eink.drawCircle(12, y - 5, 4, GxEPD_BLACK);
+    eink.setCursor(24, y);
+    eink.print(kind_name[inputs[i].kind & 3]);
+  }
+  {
+    int y = 116;
+    bool conn = periph_conn_handle != BLE_CONN_HANDLE_INVALID;
+    if (conn) eink.fillCircle(12, y - 5, 4, GxEPD_BLACK);
+    else      eink.drawCircle(12, y - 5, 4, GxEPD_BLACK);
+    eink.setCursor(24, y);
+    eink.print(conn ? "PC CONNECTED" : "PC ---");
+  }
+}
+
+// 画面更新実行。full=trueで全体リフレッシュ（ゴースト消去）
+static void einkUpdate(bool full)
+{
+  uint32_t t0 = micros();
+  Serial.printf("EPD: %s update start\n", full ? "full" : "partial");
+  if (full)
+  {
+    eink.setFullWindow();
+    eink.firstPage();
+    do { einkDrawStatus(); } while (eink.nextPage());
+    eink_partial_count = 0;
+  }
+  else
+  {
+    // partial modeへの初回突入時は_Init_Partが標準LUTを書くため、
+    // 更新直後に高速LUTを上書きして次回以降に効かせる
+    bool entering = !eink.epd2.inPartialMode();
+    eink.setPartialWindow(0, 0, eink.width(), eink.height());
+    eink.firstPage();
+    do { einkDrawStatus(); } while (eink.nextPage());
+    if (entering) eink.epd2.writeLut(eink_lut, sizeof(eink_lut));
+    eink_partial_count++;
+  }
+  Serial.printf("E-Ink %s update: %lu ms\n", full ? "full" : "partial",
+                (unsigned long)((micros() - t0) / 1000));
+}
+
 void setup()
 {
   pinMode(LED_BUILTIN, OUTPUT);
@@ -509,7 +624,23 @@ void setup()
   Bluefruit.Scanner.useActiveScan(true);
   Bluefruit.Scanner.start(0);
 
-  pinMode(D7, INPUT_PULLUP);
+  pinMode(PIN_BTN, INPUT_PULLUP);
+
+  // E-Ink状態表示：初回はfull refreshで画面を確実に初期化（約4秒ブロック）
+  // ボタン(D9)押下中はE-Inkをスキップ（起動ハング時の切り分け用）
+  eink_enable = (digitalRead(PIN_BTN) == HIGH);
+  Serial.printf("EPD: enable=%d\n", eink_enable);
+  if (eink_enable)
+  {
+    Serial.println("EPD: init");
+    eink.init(0);
+    Serial.println("EPD: init done");
+    einkUpdate(true);
+    Serial.println("EPD: first update done");
+  }
+  // SPI.begin()がD9(MISO)を掴むため、eink.init後にボタン用GPIOへ戻す
+  pinMode(PIN_BTN, INPUT_PULLUP);
+  eink_sig = einkComputeSig();
 
   Serial.println("BOOT 4: setup done, entering loop");
 
@@ -1717,6 +1848,26 @@ void pop_report_callback(hid_mouse_report_t* report)
 
 void loop()
 {
+  // E-Ink状態表示：接続状態の変化を検出し、300msのデバウンス後に更新。
+  // 30回のpartial毎に1回full refreshでゴーストを消す
+  {
+    uint32_t sig = einkComputeSig();
+    if (sig != eink_sig)
+    {
+      eink_sig = sig;
+      eink_dirty_since = millis();
+    }
+    if (eink_dirty_since && (int32_t)(millis() - eink_dirty_since) >= 300)
+    {
+      eink_dirty_since = 0;
+      if (eink_enable)
+      {
+        eink_partial_count++;
+        einkUpdate(eink_partial_count >= 30);
+      }
+    }
+  }
+
   // 遅延HOGP setup実行（pair_completeの委譲分）
   if (pending_setup_handle != BLE_CONN_HANDLE_INVALID &&
       (int32_t)(millis() - pending_setup_deadline) >= 0)
@@ -1970,17 +2121,17 @@ void loop()
     }
   }
 
-  // D7長押しでPC再ペアリング
-  if (digitalRead(D7) == LOW) {
+  // ボタン(D9)長押しでPC再ペアリング
+  if (digitalRead(PIN_BTN) == LOW) {
     uint32_t press_start = millis();
-    while (digitalRead(D7) == LOW) {
+    while (digitalRead(PIN_BTN) == LOW) {
       if (millis() - press_start >= 3000) {
-        Serial.println("D7 long press: PC pairing mode...");
+        Serial.println("BTN long press: PC pairing mode...");
         Bluefruit.Advertising.stop();
         delay(100);
         Bluefruit.Periph.clearBonds();
         startAdv();
-        while (digitalRead(D7) == LOW) {
+        while (digitalRead(PIN_BTN) == LOW) {
           sd_app_evt_wait();
         }
         break;
