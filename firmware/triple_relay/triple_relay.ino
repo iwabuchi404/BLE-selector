@@ -263,6 +263,30 @@ static void pen_add(const uint8_t* addr)
 {
   pen_add_ex(addr, 60000);
 }
+
+// minimal-ADV接続の連続失敗カウンタ。
+// RPA機器はアドレスがローテーションするのでper-addressペナルティを素通りする。
+// そのため失敗はグローバルに数え、minimal-ADV接続自体を指数バックオフで抑制する
+static uint8_t  minadv_fail_streak = 0;
+static uint32_t minadv_block_until = 0;
+static InputKind seen_lookup(const uint8_t* addr);
+
+static void minadv_note_failure(void)
+{
+  if (minadv_fail_streak < 8) minadv_fail_streak++;
+  uint32_t backoff = 60000UL << (minadv_fail_streak - 1);
+  if (backoff > 300000UL) backoff = 300000;  // 最大5分
+  minadv_block_until = millis() + backoff;
+  Serial.printf("Minimal-ADV fail streak=%u, blocking new connects %lus\n",
+                minadv_fail_streak, backoff / 1000);
+}
+
+// 抑制中か（学習済みアドレス=正常bond機器の再接続はバイパス可）
+static bool minadv_blocked(const uint8_t* addr)
+{
+  if ((int32_t)(millis() - minadv_block_until) >= 0) return false;
+  return seen_lookup(addr) == KIND_UNKNOWN;
+}
 // 遅延ペアリング用（directed接続で自動暗号化が来ない場合の一度だけ要求）
 static uint16_t pending_pair_handle = BLE_CONN_HANDLE_INVALID;
 static uint32_t pending_pair_deadline = 0;
@@ -893,6 +917,12 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
         Bluefruit.Scanner.resume();
         return;
       }
+      // 連続失敗中は未知アドレスのminimal-ADV接続を抑制
+      // （RPAでアドレスが回る機器がpen_matchを回避するためグローバル管理）
+      if (minadv_blocked(addr)) {
+        Bluefruit.Scanner.resume();
+        return;
+      }
       InputKind k = seen_lookup(addr);
       Serial.printf("ADV minimal %02X:%02X:%02X:%02X:%02X:%02X kind=%d dir=%d -> Connecting\n",
                     addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], (int)k,
@@ -1089,14 +1119,15 @@ void connect_callback(uint16_t conn_handle)
 void startMtHogpSetup(uint16_t conn_handle)
 {
   Serial.println("MT750S: Starting HOGP setup");
-  // 無線スケジューリング用：interval 20ms＋timeout 10sに統一（他リンクと公倍数化）
-  // MT750S既定8.75msのままだと他リンクのeventと衝突し supervision timeout が頻発する
+  // マウスは低レイテンシ優先で11.25msを要求（timeout 10sは維持）。
+  // MT750S既定8.75msでは他リンクと衝突しsupervision timeoutが頻発した実績がある。
+  // 不安定なら16(20ms)へ戻す
   {
     BLEConnection* c = Bluefruit.Connection(conn_handle);
-    if (c->requestConnectionParameter(16, 0, 1000)) {
-      Serial.println("MT750S: interval relax requested (20ms/10s)");
+    if (c->requestConnectionParameter(9, 0, 1000)) {
+      Serial.println("MT750S: interval requested (11.25ms/10s)");
     } else {
-      Serial.println("MT750S: interval relax request failed");
+      Serial.println("MT750S: interval request failed");
     }
   }
   Serial.print("Discovering HID Service ... ");
@@ -1161,13 +1192,7 @@ static void setup_link_by_kind(uint16_t conn_handle, InputKind kind, bool fresh,
   if (dev) dev->fresh_pairing = false;
   if (kind == KIND_POP)
   {
-    // レイテンシ優先で11.25msを要求（他リンクとの衝突で不安定なら16に戻す）
-    {
-      BLEConnection* c = Bluefruit.Connection(conn_handle);
-      if (c->requestConnectionParameter(9, 0, 1000)) {
-        Serial.println("POP: interval relax requested (11.25ms/10s)");
-      }
-    }
+    // 低レイテンシ優先：interval要求は出さずpeer初期値（実測7.5ms）を維持する
     // 名前ベースでもdiscoverは必須（characteristic handleの解決のため）
     Serial.print("POP HID discover ... ");
     bool disc_ok = popHid.discover(conn_handle);
@@ -1302,6 +1327,7 @@ void pair_complete_callback(uint16_t conn_handle, uint8_t auth_status)
     Serial.printf("Pair FAILED (status=0x%02X), disconnecting to fail fast\n", auth_status);
     if (dev && dev->from_minimal_adv) {
       pen_add(dev->addr);
+      minadv_note_failure();
     }
     Bluefruit.disconnect(conn_handle);
   }
@@ -1367,6 +1393,11 @@ void ble_event_callback(ble_evt_t* evt)
       ble_gap_conn_sec_t* s = &evt->evt.gap_evt.params.conn_sec_update.conn_sec;
       Serial.printf("EVT: CONN_SEC_UPDATE conn=%u sec=%d%d keysize=%u\n",
                     h, s->sec_mode.sm, s->sec_mode.lv, s->encr_key_size);
+      // 暗号化成功 = 正常なbond機器が戻ったのでminimal-ADV抑制を解除
+      if (s->sec_mode.sm >= 1 && s->sec_mode.lv >= 2) {
+        minadv_fail_streak = 0;
+        minadv_block_until = 0;
+      }
       break;
     }
 
@@ -1975,6 +2006,7 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
     // directed広告経由(他者宛て誤接続の可能性)は長め、それ以外は短めにして再接続チャンスを残す
     if (reason == 0x3E) {
       pen_add_ex(dev->addr, dev->from_minimal_adv ? 60000 : 5000);
+      if (dev->from_minimal_adv) minadv_note_failure();
     }
     dev->from_minimal_adv = false;
     // 切断時リリース：リンク断でPC側に残るstuckキー／ボタンを解除する
