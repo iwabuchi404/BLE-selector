@@ -37,6 +37,7 @@ struct InputDev {
   uint32_t  rx_count = 0;
   bool      from_minimal_adv = false;  // ペイロード極小のconnectable広告経由の接続か
   uint8_t   addr[6] = {0,0,0,0,0,0};
+  bool      enabled = true;            // OFFのときレポートを中継しない（エンコーダUI）
 };
 
 static InputDev inputs[3];  // POP / MT750S / KB
@@ -52,6 +53,9 @@ static uint16_t periph_conn_handle = BLE_CONN_HANDLE_INVALID;
 #define PIN_EPD_DC   D2
 #define PIN_EPD_CS   D7
 #define PIN_BTN      D9   // PC再ペアリングボタン（E-InkはMISO未使用のためD9転用）
+#define PIN_ENC_A    D5   // ロータリーエンコーダ A相（配線都合でB相と入替）
+#define PIN_ENC_B    D4   // ロータリーエンコーダ B相
+#define PIN_ENC_SW   D3   // エンコーダ押しボタン
 
 // LUT書込み・partial mode確認のためprotectedメンバを公開
 class GxEPD2_213_Ext : public GxEPD2_213
@@ -100,6 +104,19 @@ static uint32_t eink_dirty_since = 0;     // 変更検出時刻（0=dirtyなし�
 static uint32_t eink_settle_since = 0;    // 品質パス予約時刻（0=なし）
 static uint8_t  eink_partial_count = 0;   // 連続partial回数（定期的にfull clean）
 static bool     eink_enable = false;      // D9押下で起動時スキップ（デバッグ用）
+
+// --- ロータリーエンコーダUI ---
+static int8_t   ui_focus = 0;             // 接続中デバイスリスト内のフォーカス位置(0始まり)
+static uint8_t  enc_prev_ab = 0;
+static int8_t   enc_accum = 0;
+static bool     sw_raw_last = false;
+static bool     sw_state = false;
+static uint32_t sw_change_at = 0;
+static uint32_t sw_down_since = 0;
+static bool     sw_long_fired = false;
+static bool     ui_pairing = false;        // ペアリングモード（グローバル。新規HIDのみ受付）
+static uint32_t ui_pairing_since = 0;
+#define UI_PAIRING_TIMEOUT_MS 60000
 
 // ThinkBook用接続ハンドル（単一KB前提。inputs[KB]のミラー）
 static uint16_t kb_conn_handle = BLE_CONN_HANDLE_INVALID;
@@ -360,6 +377,11 @@ static void nbad_add(const uint8_t* addr)
   nbad_head = (nbad_head + 1) % 4;
 }
 
+static void nbad_clear(void)
+{
+  for (uint8_t i = 0; i < 4; i++) nbad[i].used = false;
+}
+
 // bondファイルからデバイス名を取得（PUBLIC/RANDOM_STATICのみ。ファイル名直参照）
 // レイアウト: [len|key][len|name][len|cccd]
 static bool bond_lookup_name(uint8_t addr_type, const uint8_t* addr, char* out, uint8_t outlen)
@@ -498,37 +520,66 @@ void relayKbConsumerReport(uint16_t usage);
 KbReportChar* kbFindReportCharByValueHandle(uint16_t handle);
 KbReportIdInfo* kbFindReportIdInfo(uint8_t report_id);
 void kbDisconnectReset(void);
+static int uiFocusSlot(void);
 
 // --- E-Ink表示 ---
-// 接続状態のシグネチャ（kind×接続有無×PCリンク）を計算。変化検出に使う
+// 接続状態のシグネチャ（kind×接続有無×PCリンク×UI状態）を計算。変化検出に使う
 static uint32_t einkComputeSig(void)
 {
   uint32_t sig = (periph_conn_handle != BLE_CONN_HANDLE_INVALID) ? 1 : 0;
+  sig = sig * 4 + (uint32_t)(ui_focus & 3);
+  // ペアリングモード：残り秒を10秒単位で含めてカウントダウン描画を駆動
+  sig = sig * 8 + (ui_pairing ?
+      (uint32_t)((UI_PAIRING_TIMEOUT_MS - (millis() - ui_pairing_since)) / 10000 + 1) : 0);
   for (uint8_t i = 0; i < 3; i++)
-    sig = sig * 33 + (uint32_t)inputs[i].kind * 4 +
-          (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID ? 1 : 0);
+    sig = sig * 33 + (uint32_t)inputs[i].kind * 8 +
+          (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID ? 4 : 0) +
+          (inputs[i].enabled ? 2 : 0);
   return sig;
 }
 
-// 状態画面描画（横置き 250x122）
+// 状態画面描画（横置き 250x122）。接続中デバイスのみリスト表示
 static void einkDrawStatus(void)
 {
-  static const char* kind_name[] = { "----", "POP", "MT750S", "ThinkBook" };
+  static const char* kind_name[] = { "HID?", "POP", "MT750S", "ThinkBook" };
+  uiFocusSlot();  // 接続数変動でui_focusがはみ出していたらクランプ
   eink.setRotation(1);
   eink.setFont(&FreeMonoBold9pt7b);
   eink.setTextColor(GxEPD_BLACK);
   eink.fillScreen(GxEPD_WHITE);
   eink.setCursor(4, 16);
   eink.print("BLE SELECTOR");
+  if (ui_pairing)
+  {
+    // モード表示＋残り秒
+    uint32_t rem = (UI_PAIRING_TIMEOUT_MS - (millis() - ui_pairing_since)) / 1000;
+    eink.setCursor(160, 16);
+    eink.printf("PAIR %lus", (unsigned long)rem);
+  }
   eink.drawFastHLine(0, 24, eink.width(), GxEPD_BLACK);
+  uint8_t row = 0;
   for (uint8_t i = 0; i < 3; i++)
   {
-    int y = 50 + i * 22;
-    bool conn = inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID;
-    if (conn) eink.fillCircle(12, y - 5, 4, GxEPD_BLACK);
-    else      eink.drawCircle(12, y - 5, 4, GxEPD_BLACK);
+    if (inputs[i].conn_handle == BLE_CONN_HANDLE_INVALID) continue;
+    int y = 50 + row * 22;
+    bool foc = (row == ui_focus);
+    uint16_t fg = foc ? GxEPD_WHITE : GxEPD_BLACK;
+    if (foc)
+    {
+      eink.fillRect(0, y - 14, eink.width(), 20, GxEPD_BLACK);  // フォーカス行を反転
+      eink.setTextColor(GxEPD_WHITE);
+    }
+    eink.fillCircle(12, y - 5, 4, fg);
     eink.setCursor(24, y);
     eink.print(kind_name[inputs[i].kind & 3]);
+    if (!inputs[i].enabled) eink.print(" OFF");
+    if (foc) eink.setTextColor(GxEPD_BLACK);
+    row++;
+  }
+  if (row == 0)
+  {
+    eink.setCursor(24, 50);
+    eink.print(ui_pairing ? "WAITING..." : "NO DEVICES");
   }
   {
     int y = 116;
@@ -569,6 +620,97 @@ static void einkUpdate(uint8_t mode)
   }
   Serial.printf("E-Ink %s update: %lu ms\n", names[mode],
                 (unsigned long)((micros() - t0) / 1000));
+}
+
+// --- エンコーダUI操作 ---
+
+// 接続中スロット数（表示・フォーカス移動の対象）
+static uint8_t ui_active_count(void)
+{
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < 3; i++)
+    if (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID) n++;
+  return n;
+}
+
+// 接続中リストのnth番目がinputsの何番かを返す（なければ0xFF）
+static uint8_t ui_active_slot(uint8_t nth)
+{
+  for (uint8_t i = 0; i < 3; i++)
+    if (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID && nth-- == 0) return i;
+  return 0xFF;
+}
+
+// フォーカス対象のスロット番号（リスト変動でui_focusをクランプ。無ければ-1）
+static int uiFocusSlot(void)
+{
+  uint8_t n = ui_active_count();
+  if (n == 0) return -1;
+  if (ui_focus >= (int8_t)n) ui_focus = n - 1;
+  if (ui_focus < 0) ui_focus = 0;
+  return ui_active_slot((uint8_t)ui_focus);
+}
+
+// 新規デバイスが入れる空きスロット（kind未解決かつ未接続）
+static bool uiFreeSlot(void)
+{
+  for (uint8_t i = 0; i < 3; i++)
+    if (inputs[i].conn_handle == BLE_CONN_HANDLE_INVALID &&
+        inputs[i].kind == KIND_UNKNOWN) return true;
+  return false;
+}
+
+// 短押し：スロットのON/OFF切替（OFFでレポート中継を止める）
+static void uiToggleSlot(uint8_t i)
+{
+  InputDev* dev = &inputs[i];
+  if (dev->enabled)
+  {
+    // 押しっぱなし状態のまま無効化されるとPC側で固着するため中立を流す
+    // （enabled=falseにしてからだとリレー関数側でブロックされるので先に送る）
+    if (dev->kind == KIND_KB) relayKbKeyboardReport(0, (const uint8_t[6]){0});
+    else rqEnqueueAccum(0, 0, 0, 0, 0);
+  }
+  dev->enabled = !dev->enabled;
+  Serial.printf("UI: slot %d enabled=%d\n", i, dev->enabled);
+}
+
+// 長押し：グローバルペアリングモードのON/OFF。
+// ON中は未知HIDデバイスの新規接続を受け付け、60秒または再長押しで解除
+static void uiSetPairing(bool on)
+{
+  if (on == ui_pairing) return;
+  ui_pairing = on;
+  ui_pairing_since = millis();
+  if (on)
+  {
+    nbad_clear();  // 過去にスキップした未知HIDの再試行を許可
+    Serial.printf("UI: pairing mode ON (free slot=%d)\n", (int)uiFreeSlot());
+  }
+  else
+  {
+    Serial.println("UI: pairing mode OFF");
+  }
+}
+
+// --- モード表示LED（RGB内蔵、GPIO消費なし）---
+static void uiLedUpdate(void)
+{
+  if (ui_pairing)
+  {
+    // ペアリング中：青を5Hz点滅
+    bool on = ((millis() / 100) & 1) == 0;
+    digitalWrite(LED_BLUE,  on  ? LED_STATE_ON : !LED_STATE_ON);
+    digitalWrite(LED_GREEN, !LED_STATE_ON);
+  }
+  else
+  {
+    // 通常：緑の短いハートビート（2秒周期・40ms点灯）
+    bool on = (millis() % 2000) < 40;
+    digitalWrite(LED_GREEN, on  ? LED_STATE_ON : !LED_STATE_ON);
+    digitalWrite(LED_BLUE,  !LED_STATE_ON);
+  }
+  digitalWrite(LED_RED, !LED_STATE_ON);
 }
 
 void setup()
@@ -644,6 +786,13 @@ void setup()
   Bluefruit.Scanner.start(0);
 
   pinMode(PIN_BTN, INPUT_PULLUP);
+  pinMode(PIN_ENC_A, INPUT_PULLUP);
+  pinMode(PIN_ENC_B, INPUT_PULLUP);
+  pinMode(PIN_ENC_SW, INPUT_PULLUP);
+  enc_prev_ab = (digitalRead(PIN_ENC_A) ? 2 : 0) | (digitalRead(PIN_ENC_B) ? 1 : 0);
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_BLUE, OUTPUT);
 
   // E-Ink状態表示：初回はfull refreshで画面を確実に初期化（約4秒ブロック）
   // ボタン(D9)押下中はE-Inkをスキップ（起動ハング時の切り分け用）
@@ -790,6 +939,21 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
     }
     if (kind == KIND_UNKNOWN)
     {
+      // ペアリングモード中は未知HIDも新規デバイスとして接続を試みる
+      if (ui_pairing && report->type.connectable != 0 && uiFreeSlot() &&
+          !pen_match(addr) && !addr_busy(addr))
+      {
+        Serial.printf("ADV unknown-HID %02X:%02X:%02X:%02X:%02X:%02X name=\"%s\" -> Connecting (pairing mode)\n",
+                      addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], name);
+        pending_kind = KIND_UNKNOWN;
+        pending_minimal_adv = false;
+        memcpy(pending_target_addr, addr, 6);
+        pending_target_valid = true;
+        connect_req_pending = true;
+        connect_req_deadline = millis() + 6000;
+        Bluefruit.Central.connect(report);
+        return;
+      }
       // 未知HIDはログしてスルー（内訳特定用）
       Serial.printf("ADV unknown-HID %02X:%02X:%02X:%02X:%02X:%02X RSSI=%d name=\"%s\"\n",
                     addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
@@ -901,6 +1065,8 @@ void connect_callback(uint16_t conn_handle)
       if (inputs[i].conn_handle == BLE_CONN_HANDLE_INVALID && inputs[i].kind == KIND_UNKNOWN) {
         inputs[i].conn_handle = conn_handle;
         inputs[i].from_minimal_adv = from_minimal_adv;
+        // ペアリングモード中の新規接続は窓を延長（複数台の連続ペアリング用）
+        if (ui_pairing) ui_pairing_since = millis();
         memcpy(inputs[i].addr, pending_target_addr, 6);
         if (pending_kind != KIND_UNKNOWN) {
           inputs[i].kind = pending_kind;
@@ -995,11 +1161,11 @@ static void setup_link_by_kind(uint16_t conn_handle, InputKind kind, bool fresh,
   if (dev) dev->fresh_pairing = false;
   if (kind == KIND_POP)
   {
-    // 無線スケジューリング用：interval 20ms＋timeout 10sに統一（他リンクと公倍数化）
+    // レイテンシ優先で11.25msを要求（他リンクとの衝突で不安定なら16に戻す）
     {
       BLEConnection* c = Bluefruit.Connection(conn_handle);
-      if (c->requestConnectionParameter(16, 0, 1000)) {
-        Serial.println("POP: interval relax requested (20ms/10s)");
+      if (c->requestConnectionParameter(9, 0, 1000)) {
+        Serial.println("POP: interval relax requested (11.25ms/10s)");
       }
     }
     // 名前ベースでもdiscoverは必須（characteristic handleの解決のため）
@@ -1362,10 +1528,11 @@ void ble_event_callback(ble_evt_t* evt)
       if (hvx_log_count < 3) {
         Serial.printf("GATT HVX non-KB conn=%u handle=%u len=%u (kb=%u)\n",
                       h, hvx->handle, hvx->len, kb_conn_handle);
+        hvx_log_count++;  // UNKNOWN-kind機器の通知洪水でprintfが無限発火するのを防ぐ
       }
       // MT750S接続のhandle=29のみ処理（POPはlibrary経由）
       InputDev* dev = dev_by_handle(h);
-      if (!dev || dev->kind != KIND_MT750S) break;
+      if (!dev || dev->kind != KIND_MT750S || !dev->enabled) break;
 
       if (hvx_log_count < 10) {
         Serial.printf("MT750S HVX handle=%u len=%u data=%02X %02X %02X %02X\n",
@@ -1385,7 +1552,6 @@ void ble_event_callback(ble_evt_t* evt)
         if (y12 & 0x800) y12 |= 0xF000;
         rqEnqueueAccum(x12, y12, (int8_t)hvx->data[4], (int8_t)hvx->data[5], buttons);
         dev->rx_count++;
-        digitalWrite(LED_BUILTIN, LOW);
       }
       break;
     }
@@ -1588,6 +1754,8 @@ KbReportIdInfo* kbFindReportIdInfo(uint8_t report_id)
 
 void relayKbKeyboardReport(uint8_t modifier, const uint8_t keycodes[6])
 {
+  InputDev* dev = dev_by_kind(KIND_KB);
+  if (dev && !dev->enabled) return;  // OFF中は中継しない
   // 直前と同一内容は破棄（重複送信の無線負荷削減）
   if (kb_fifo_count > 0) {
     uint8_t prev = (kb_fifo_tail + KB_FIFO_DEPTH - 1) % KB_FIFO_DEPTH;
@@ -1610,6 +1778,8 @@ void relayKbKeyboardReport(uint8_t modifier, const uint8_t keycodes[6])
 
 void relayKbConsumerReport(uint16_t usage)
 {
+  InputDev* dev = dev_by_kind(KIND_KB);
+  if (dev && !dev->enabled) return;  // OFF中は中継しない
   if (cons_count > 0) {
     uint8_t prev = (cons_tail + CONS_FIFO_DEPTH - 1) % CONS_FIFO_DEPTH;
     if (cons_fifo[prev] == usage) {
@@ -1832,6 +2002,7 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
     // kindもクリアする（ stale kindが残ると新デバイスがスロットを取れない）。
     // 再解決は名前・アドレス学習・probeで行う
     dev->kind = KIND_UNKNOWN;
+    dev->enabled = true;   // スロットが空いたら次のデバイスはONで始める
   }
   // 空きが出たらスキャン再開（restartOnDisconnectだけでは戻らない場合があるため明示）
   Serial.println("Restarting scan after disconnect");
@@ -1844,6 +2015,10 @@ void periph_connect_callback(uint16_t conn_handle)
 {
   periph_conn_handle = conn_handle;
   Serial.println("Output: PC connected");
+  // 広告側PPP(7.5ms)が無視され15msで張られるケースがあるため、
+  // 接続後にL2CAPパラメータ更新で7.5msを再要求する（PCが拒否すれば現状維持）
+  BLEConnection* conn = Bluefruit.Connection(conn_handle);
+  if (conn) conn->requestConnectionParameter(6, 0, 400);
 }
 
 void periph_disconnect_callback(uint16_t conn_handle, uint8_t reason)
@@ -1857,16 +2032,19 @@ void periph_disconnect_callback(uint16_t conn_handle, uint8_t reason)
 
 void pop_report_callback(hid_mouse_report_t* report)
 {
-  rqEnqueueAccum(report->x, report->y, report->wheel, report->pan, report->buttons);
   InputDev* dev = dev_by_kind(KIND_POP);
+  if (dev && !dev->enabled) return;  // OFF中は中継しない
+  rqEnqueueAccum(report->x, report->y, report->wheel, report->pan, report->buttons);
   if (dev) dev->rx_count++;
-  digitalWrite(LED_BUILTIN, LOW);
 }
 
 // --- Main loop ---
 
+static volatile uint32_t loop_count = 0;  // loop回転数（Statsで実効Hz算出用）
+
 void loop()
 {
+  loop_count++;
   // E-Ink状態表示：2段更新。
   //   変化から100ms後 → 高速partial（即フィードバック、薄くてもよい）
   //   さらに1.5秒無変化 → 標準partial（品質パス、ちゃんと描き直す）
@@ -1898,6 +2076,62 @@ void loop()
       }
     }
   }
+
+  // ロータリーエンコーダ：A/B相をポーリングでクアドラチャデコード。
+  // EC11系は1デタント=4遷移なので|accum|>=4で1ステップ
+  {
+    static const int8_t tt[16] = {
+      0, -1, +1, 0,
+      +1, 0, 0, -1,
+      -1, 0, 0, +1,
+      0, +1, -1, 0
+    };
+    uint8_t ab = (digitalRead(PIN_ENC_A) ? 2 : 0) | (digitalRead(PIN_ENC_B) ? 1 : 0);
+    enc_accum += tt[(enc_prev_ab << 2) | ab];
+    enc_prev_ab = ab;
+    if (enc_accum >= 4)
+    {
+      enc_accum = 0;
+      uint8_t n = ui_active_count();
+      if (n > 0) { ui_focus = (ui_focus + 1) % n; Serial.printf("UI: focus=%d\n", ui_focus); }
+    }
+    else if (enc_accum <= -4)
+    {
+      enc_accum = 0;
+      uint8_t n = ui_active_count();
+      if (n > 0) { ui_focus = (ui_focus + n - 1) % n; Serial.printf("UI: focus=%d\n", ui_focus); }
+    }
+  }
+  // エンコーダSW：25msデバウンス。短押し(<2s)=フォーカス機器のON/OFF、
+  // 長押し(2s)=ペアリングモード切替（新規HID受付窓、60秒で自動解除）
+  {
+    bool raw = (digitalRead(PIN_ENC_SW) == LOW);
+    if (raw != sw_raw_last) { sw_raw_last = raw; sw_change_at = millis(); }
+    if (raw != sw_state && (int32_t)(millis() - sw_change_at) >= 25)
+    {
+      sw_state = raw;
+      if (sw_state)
+      {
+        sw_down_since = millis();
+        sw_long_fired = false;
+      }
+      else if (!sw_long_fired && (int32_t)(millis() - sw_down_since) < 2000)
+      {
+        int s = uiFocusSlot();
+        if (s >= 0) uiToggleSlot((uint8_t)s);
+      }
+    }
+    if (sw_state && !sw_long_fired && (int32_t)(millis() - sw_down_since) >= 2000)
+    {
+      sw_long_fired = true;
+      uiSetPairing(!ui_pairing);
+    }
+  }
+  // ペアリングモードのタイムアウト
+  if (ui_pairing && (int32_t)(millis() - ui_pairing_since) >= UI_PAIRING_TIMEOUT_MS)
+    uiSetPairing(false);
+  // モード表示LED
+  uiLedUpdate();
 
   // 遅延HOGP setup実行（pair_completeの委譲分）
   if (pending_setup_handle != BLE_CONN_HANDLE_INVALID &&
@@ -2173,12 +2407,10 @@ void loop()
 
   // 共有accumulator → PC（single-slot chunk送信）。
   // 送信失敗時は減算せずリトライする（欠落ゼロ）。
-  // PCリンク周期（15ms）に合わせ14ms間隔で送出する（キュー溢れ・バーストを抑制）
-  static uint32_t last_mse_send = 0;
-  if (rq_valid && periph_conn_handle != BLE_CONN_HANDLE_INVALID &&
-      (millis() - last_mse_send) >= 14)
+  // 間引きなし：pendingがあれば毎loop送出し、notifyキュー満杯時は
+  // mouseReport()がfalseを返すので蓄積値は失われず次回に回る
+  if (rq_valid && periph_conn_handle != BLE_CONN_HANDLE_INVALID)
   {
-    last_mse_send = millis();
     int8_t tx_x = (int8_t)(pending_x > 127 ? 127 : (pending_x < -128 ? -128 : pending_x));
     int8_t tx_y = (int8_t)(pending_y > 127 ? 127 : (pending_y < -128 ? -128 : pending_y));
     int8_t tx_wheel = 0;
@@ -2279,14 +2511,6 @@ void loop()
     }
   }
 
-  if (digitalRead(LED_BUILTIN) == LOW)
-  {
-    static uint32_t last_led = 0;
-    if (millis() - last_led > 10) digitalWrite(LED_BUILTIN, HIGH);
-    else if (last_led == 0) last_led = millis();
-    if (digitalRead(LED_BUILTIN) == LOW) last_led = millis();
-  }
-
   // スロット満杯時はスキャン停止（radio timeの50%を食うため。
   // 空きが出たらrestartOnDisconnectで自動再開）。
   // 1台以上接続中は低デューティ（400ms/20ms）に落として無線を空ける
@@ -2324,14 +2548,17 @@ void loop()
     InputDev* pop = dev_by_kind(KIND_POP);
     InputDev* mt  = dev_by_kind(KIND_MT750S);
     InputDev* kb  = dev_by_kind(KIND_KB);
-    Serial.printf("Stats: POP_rx=%lu MT_rx=%lu KB_rx=%lu KB_cons=%lu enq=%lu dup=%lu TX_OK=%lu FAIL=%lu(m=%lu/k=%lu/c=%lu) PC=%s ADV=%lu HID=%lu\n",
+    static uint32_t prev_loop_count = 0;
+    uint32_t lc = loop_count;
+    Serial.printf("Stats: POP_rx=%lu MT_rx=%lu KB_rx=%lu KB_cons=%lu enq=%lu dup=%lu TX_OK=%lu FAIL=%lu(m=%lu/k=%lu/c=%lu) PC=%s ADV=%lu HID=%lu loop/s=%lu\n",
                   pop ? pop->rx_count : 0, mt ? mt->rx_count : 0,
                   kb ? kb->rx_count : 0, kb_consumer_rx_count,
                   rq_enqueue_count, tx_dup_suppressed,
                   periph_tx_ok, periph_tx_fail,
                   tx_fail_mouse, tx_fail_kb, tx_fail_consumer,
                   periph_conn_handle != BLE_CONN_HANDLE_INVALID ? "yes" : "no",
-                  scan_adv_total, scan_adv_hid);
+                  scan_adv_total, scan_adv_hid, (lc - prev_loop_count) / 5);
+    prev_loop_count = lc;
     if (periph_conn_handle != BLE_CONN_HANDLE_INVALID)
     {
       BLEConnection* pc = Bluefruit.Connection(periph_conn_handle);
