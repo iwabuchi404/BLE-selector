@@ -46,13 +46,14 @@ static uint16_t periph_conn_handle = BLE_CONN_HANDLE_INVALID;
 // =========================================================================
 // E-Ink status display (HINK-E0213A04 / IL3895 via SMPL_2021.7.22_V2 P4)
 //   BUSY->D0  RST->D1  DC->D2  CS->D7  CLK->D8(SCK)  MOSI->D10  BTN->D9
+//   エンコーダ SW->D3 A->D5 B->D4  モード切替/PCペアリングボタン->D9
 // =========================================================================
 
 #define PIN_EPD_BUSY D0
 #define PIN_EPD_RST  D1
 #define PIN_EPD_DC   D2
 #define PIN_EPD_CS   D7
-#define PIN_BTN      D9   // PC再ペアリングボタン（E-InkはMISO未使用のためD9転用）
+#define PIN_BTN      D9   // UIモード切替(短押し)/PCペアリング(長押し)ボタン
 #define PIN_ENC_A    D5   // ロータリーエンコーダ A相（配線都合でB相と入替）
 #define PIN_ENC_B    D4   // ロータリーエンコーダ B相
 #define PIN_ENC_SW   D3   // エンコーダ押しボタン
@@ -118,6 +119,22 @@ static bool     ui_pairing = false;        // ペアリングモード（グロ�
 static uint32_t ui_pairing_since = 0;
 #define UI_PAIRING_TIMEOUT_MS 60000
 
+// --- PC選択モード：bondは複数保持・接続は1本 ---
+#define PC_LIST_MAX 5
+struct PcEntry {
+  ble_gap_addr_t id_addr;   // peer identity address（bondキー由来）
+  ble_gap_irk_t  irk;       // RPA解決用
+  char           name[20];
+};
+static PcEntry  pc_list[PC_LIST_MAX];
+static uint8_t  pc_count = 0;
+static int8_t   pc_selected = -1;        // -1 = 未選択（bond済みなら誰でも可）
+static int8_t   pc_focus = 0;            // PCモードのフォーカス位置
+static uint8_t  ui_mode = 0;             // 0=デバイス 1=PC選択
+static bool     ui_pc_pairing = false;   // PCペアリングモード（新規PC受付窓）
+static uint32_t ui_pc_pairing_since = 0;
+static uint32_t pc_rescan_at = 0;        // bond保存遅延後のリスト再スキャン予約
+
 // ThinkBook用接続ハンドル（単一KB前提。inputs[KB]のミラー）
 static uint16_t kb_conn_handle = BLE_CONN_HANDLE_INVALID;
 
@@ -164,6 +181,7 @@ static int8_t   last_sent_mse_y = 0;
 static int8_t   last_sent_mse_wheel = 0;
 static int8_t   last_sent_mse_pan = 0;
 static bool     last_sent_mse_set = false;
+static volatile uint32_t last_hid_rx_ms = 0;  // 直近のHID入力時刻（E-Ink FULL延期判定用）
 
 static void rqEnqueueAccum(int16_t x, int16_t y, int8_t wheel, int8_t pan, uint8_t buttons)
 {
@@ -175,6 +193,7 @@ static void rqEnqueueAccum(int16_t x, int16_t y, int8_t wheel, int8_t pan, uint8
   if (rq_valid) rq_overwritten++;
   rq_valid = true;
   rq_enqueue_count++;
+  last_hid_rx_ms = millis();
 }
 
 // --- 統計（方向別TX_FAIL） ---
@@ -551,16 +570,29 @@ static int uiFocusSlot(void);
 static uint32_t einkComputeSig(void)
 {
   uint32_t sig = (periph_conn_handle != BLE_CONN_HANDLE_INVALID) ? 1 : 0;
+  sig = sig * 2 + (uint32_t)ui_mode;
   sig = sig * 4 + (uint32_t)(ui_focus & 3);
+  sig = sig * 4 + (uint32_t)(pc_focus & 3);
+  sig = sig * 8 + (uint32_t)(pc_selected < 0 ? 7 : (pc_selected & 7));
   // ペアリングモード：残り秒を10秒単位で含めてカウントダウン描画を駆動
   sig = sig * 8 + (ui_pairing ?
       (uint32_t)((UI_PAIRING_TIMEOUT_MS - (millis() - ui_pairing_since)) / 10000 + 1) : 0);
+  sig = sig * 8 + (ui_pc_pairing ?
+      (uint32_t)((UI_PAIRING_TIMEOUT_MS - (millis() - ui_pc_pairing_since)) / 10000 + 1) : 0);
   for (uint8_t i = 0; i < 3; i++)
     sig = sig * 33 + (uint32_t)inputs[i].kind * 8 +
           (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID ? 4 : 0) +
           (inputs[i].enabled ? 2 : 0);
+  // PC bondリスト（名前の軽量ハッシュ）
+  uint32_t ph = pc_count;
+  for (uint8_t i = 0; i < pc_count; i++)
+    for (const char* p = pc_list[i].name; *p; p++) ph = ph * 31 + (uint8_t)*p;
+  sig = sig * 131 + ph;
   return sig;
 }
+
+// 接続中PCがpc_listの何番か（不明・未接続は-1）。軽量（メモリ上のIRK照合のみ）
+static int pcConnIndex(void);
 
 // 状態画面描画（横置き 250x122）。接続中デバイスのみリスト表示
 static void einkDrawStatus(void)
@@ -572,15 +604,58 @@ static void einkDrawStatus(void)
   eink.setTextColor(GxEPD_BLACK);
   eink.fillScreen(GxEPD_WHITE);
   eink.setCursor(4, 16);
-  eink.print("BLE SELECTOR");
-  if (ui_pairing)
+  eink.print(ui_mode == 1 ? "PC SELECT" : "BLE SELECTOR");
+  if (ui_pc_pairing || ui_pairing)
   {
-    // モード表示＋残り秒
-    uint32_t rem = (UI_PAIRING_TIMEOUT_MS - (millis() - ui_pairing_since)) / 1000;
-    eink.setCursor(160, 16);
-    eink.printf("PAIR %lus", (unsigned long)rem);
+    // モード表示＋残り秒（9pt等幅=約12px/字で右寄せ、折り返し防止）
+    uint32_t rem = (UI_PAIRING_TIMEOUT_MS -
+        (millis() - (ui_pc_pairing ? ui_pc_pairing_since : ui_pairing_since))) / 1000;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%s%lu", ui_pc_pairing ? "PC PAIR " : "PAIR ", (unsigned long)rem);
+    eink.setCursor(eink.width() - (int)strlen(buf) * 12, 16);
+    eink.print(buf);
   }
   eink.drawFastHLine(0, 24, eink.width(), GxEPD_BLACK);
+
+  if (ui_mode == 1)
+  {
+    // --- PC選択モード：bond済みPC一覧 ---
+    int conn_idx = pcConnIndex();
+    if (pc_focus >= (int8_t)pc_count) pc_focus = pc_count - 1;
+    if (pc_focus < 0) pc_focus = 0;
+    for (uint8_t i = 0; i < pc_count; i++)
+    {
+      int y = 50 + i * 22;
+      bool foc = (i == pc_focus);
+      if (foc)
+      {
+        eink.fillRect(0, y - 14, eink.width(), 20, GxEPD_BLACK);
+        eink.setTextColor(GxEPD_WHITE);
+      }
+      if (i == conn_idx) eink.fillCircle(12, y - 5, 4, foc ? GxEPD_WHITE : GxEPD_BLACK);
+      else               eink.drawCircle(12, y - 5, 4, foc ? GxEPD_WHITE : GxEPD_BLACK);
+      eink.setCursor(24, y);
+      eink.print(pc_list[i].name);
+      if (i == pc_selected) eink.print(" *");
+      if (foc) eink.setTextColor(GxEPD_BLACK);
+    }
+    if (pc_count == 0)
+    {
+      eink.setCursor(24, 50);
+      eink.print(ui_pc_pairing ? "WAITING..." : "NO PC BONDS");
+    }
+    {
+      int y = 116;
+      bool conn = periph_conn_handle != BLE_CONN_HANDLE_INVALID;
+      if (conn) eink.fillCircle(12, y - 5, 4, GxEPD_BLACK);
+      else      eink.drawCircle(12, y - 5, 4, GxEPD_BLACK);
+      eink.setCursor(24, y);
+      if (conn && conn_idx >= 0) eink.printf("PC: %s", pc_list[conn_idx].name);
+      else eink.print(conn ? "PC CONNECTED" : "PC ---");
+    }
+    return;
+  }
+
   uint8_t row = 0;
   for (uint8_t i = 0; i < 3; i++)
   {
@@ -608,10 +683,12 @@ static void einkDrawStatus(void)
   {
     int y = 116;
     bool conn = periph_conn_handle != BLE_CONN_HANDLE_INVALID;
+    int ci = conn ? pcConnIndex() : -1;
     if (conn) eink.fillCircle(12, y - 5, 4, GxEPD_BLACK);
     else      eink.drawCircle(12, y - 5, 4, GxEPD_BLACK);
     eink.setCursor(24, y);
-    eink.print(conn ? "PC CONNECTED" : "PC ---");
+    if (conn && ci >= 0) eink.printf("PC: %s", pc_list[ci].name);
+    else eink.print(conn ? "PC CONNECTED" : "PC ---");
   }
 }
 
@@ -717,15 +794,142 @@ static void uiSetPairing(bool on)
   }
 }
 
+// --- PC選択モード（peripheral bond複数保持、接続は1本） ---
+
+// BOND_DIR_PRPHを列挙してpc_listを再構築
+static void pcScanBonds(void)
+{
+  pc_count = 0;
+  Adafruit_LittleFS_Namespace::File dir(InternalFS);
+  if (!dir.open(BOND_DIR_PRPH, Adafruit_LittleFS_Namespace::FILE_O_READ)) return;
+  Adafruit_LittleFS_Namespace::File file(InternalFS);
+  while (pc_count < PC_LIST_MAX &&
+         (file = dir.openNextFile(Adafruit_LittleFS_Namespace::FILE_O_READ)))
+  {
+    if (!file.isDirectory())
+    {
+      int keylen = file.read();
+      if (keylen == (int)sizeof(bond_keys_t))
+      {
+        bond_keys_t keys;
+        file.read((uint8_t*)&keys, keylen);
+        int nlen = file.read();
+        char nm[sizeof(pc_list[0].name)] = {0};
+        if (nlen > 0)
+        {
+          int rd = nlen < (int)sizeof(nm) ? nlen : (int)sizeof(nm) - 1;
+          file.read((uint8_t*)nm, rd);
+          nm[sizeof(nm) - 1] = 0;
+        }
+        PcEntry* e = &pc_list[pc_count++];
+        e->id_addr = keys.peer_id.id_addr_info;
+        e->irk     = keys.peer_id.id_info;
+        strncpy(e->name, nm, sizeof(e->name) - 1);
+        e->name[sizeof(e->name) - 1] = 0;
+        if (!e->name[0])
+          snprintf(e->name, sizeof(e->name), "PC-%02X%02X",
+                   e->id_addr.addr[4], e->id_addr.addr[5]);
+      }
+    }
+    file.close();
+  }
+  dir.close();
+  if (pc_focus >= (int8_t)pc_count) pc_focus = pc_count - 1;
+  if (pc_focus < 0) pc_focus = 0;
+  Serial.printf("PC bonds: %u\n", pc_count);
+}
+
+// 接続中peripheral peerがpc_listの何番か（不明・未接続は-1）
+static int pcMatchPeer(uint16_t conn_handle)
+{
+  if (conn_handle == BLE_CONN_HANDLE_INVALID) return -1;
+  BLEConnection* conn = Bluefruit.Connection(conn_handle);
+  if (!conn) return -1;
+  ble_gap_addr_t peer = conn->getPeerAddr();
+  for (uint8_t i = 0; i < pc_count; i++)
+  {
+    if (memcmp(peer.addr, pc_list[i].id_addr.addr, 6) == 0) return i;
+    if (peer.addr_type == BLE_GAP_ADDR_TYPE_RANDOM_PRIVATE_RESOLVABLE &&
+        Bluefruit.Security.resolveAddress(&peer, &pc_list[i].irk)) return i;
+  }
+  return -1;
+}
+
+static int pcConnIndex(void)
+{
+  return pcMatchPeer(periph_conn_handle);
+}
+
+// 短押し（PCモード）：フォーカス中のPCを選択して切替
+static void pcSelect(uint8_t idx)
+{
+  if (idx >= pc_count) return;
+  pc_selected = (int8_t)idx;
+  Serial.printf("UI: PC selected [%d] %s\n", idx, pc_list[idx].name);
+  if (periph_conn_handle != BLE_CONN_HANDLE_INVALID)
+  {
+    int cur = pcMatchPeer(periph_conn_handle);
+    if (cur != pc_selected)
+    {
+      Serial.println("UI: switching PC link...");
+      Bluefruit.disconnect(periph_conn_handle);  // restartOnDisconnectで再広告
+    }
+  }
+  if (!Bluefruit.Advertising.isRunning() &&
+      periph_conn_handle == BLE_CONN_HANDLE_INVALID)
+  {
+    Bluefruit.Advertising.stop();
+    startAdv();
+  }
+}
+
+// 長押し（PCモード）：PCペアリングモードON/OFF。ON中は新規PCを受け付ける
+static void uiSetPcPairing(bool on)
+{
+  if (on == ui_pc_pairing) return;
+  ui_pc_pairing = on;
+  ui_pc_pairing_since = millis();
+  if (on)
+  {
+    // 接続中はconnectable広告が出ないため、新規PCを受けるには一旦切る
+    if (periph_conn_handle != BLE_CONN_HANDLE_INVALID)
+      Bluefruit.disconnect(periph_conn_handle);
+    Bluefruit.Advertising.stop();
+    startAdv();
+    Serial.println("UI: PC pairing mode ON");
+  }
+  else
+  {
+    Serial.println("UI: PC pairing mode OFF");
+  }
+}
+
 // --- モード表示LED（RGB内蔵、GPIO消費なし）---
 static void uiLedUpdate(void)
 {
+  if (ui_pc_pairing)
+  {
+    // PCペアリング中：紫（赤+青）を5Hz点滅
+    bool on = ((millis() / 100) & 1) == 0;
+    digitalWrite(LED_BLUE,  on  ? LED_STATE_ON : !LED_STATE_ON);
+    digitalWrite(LED_RED,   on  ? LED_STATE_ON : !LED_STATE_ON);
+    digitalWrite(LED_GREEN, !LED_STATE_ON);
+    return;
+  }
   if (ui_pairing)
   {
-    // ペアリング中：青を5Hz点滅
+    // デバイスペアリング中：青を5Hz点滅
     bool on = ((millis() / 100) & 1) == 0;
     digitalWrite(LED_BLUE,  on  ? LED_STATE_ON : !LED_STATE_ON);
     digitalWrite(LED_GREEN, !LED_STATE_ON);
+  }
+  else if (ui_mode == 1)
+  {
+    // PC選択モード：緑のダブルパルス（2秒周期・40ms×2）
+    uint32_t t = millis() % 2000;
+    bool on = (t < 40) || (t >= 160 && t < 200);
+    digitalWrite(LED_GREEN, on  ? LED_STATE_ON : !LED_STATE_ON);
+    digitalWrite(LED_BLUE,  !LED_STATE_ON);
   }
   else
   {
@@ -814,6 +1018,7 @@ void setup()
   pinMode(PIN_ENC_B, INPUT_PULLUP);
   pinMode(PIN_ENC_SW, INPUT_PULLUP);
   enc_prev_ab = (digitalRead(PIN_ENC_A) ? 2 : 0) | (digitalRead(PIN_ENC_B) ? 1 : 0);
+  pcScanBonds();   // peripheral bond一覧を構築（PC選択モード用）
   pinMode(LED_RED, OUTPUT);
   pinMode(LED_GREEN, OUTPUT);
   pinMode(LED_BLUE, OUTPUT);
@@ -1296,7 +1501,21 @@ void pair_complete_callback(uint16_t conn_handle, uint8_t auth_status)
 {
   BLEConnection* conn = Bluefruit.Connection(conn_handle);
   if (!conn) return;
-  if (conn->getRole() != BLE_GAP_ROLE_CENTRAL) return;
+  if (conn->getRole() != BLE_GAP_ROLE_CENTRAL)
+  {
+    // Peripheral側：新規PCのbond完了を検出したらリスト再スキャン
+    // （bondファイル保存はada_callback経由で遅延するため800ms後に実施）
+    if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS && conn->bonded())
+    {
+      Serial.println("PC pair OK: bond saved, rescanning list...");
+      pc_rescan_at = millis() + 800;
+    }
+    else
+    {
+      Serial.printf("PC pair failed status=0x%02X\n", auth_status);
+    }
+    return;
+  }
   if (pairing_active_handle == conn_handle) pairing_active_handle = BLE_CONN_HANDLE_INVALID;
 
   Serial.printf("Pair complete: handle=%u status=0x%02X secured=%d bonded=%d\n",
@@ -1863,6 +2082,7 @@ void kbHandleHvx(uint16_t conn_handle, ble_gattc_evt_hvx_t* hvx)
 
   InputDev* dev = dev_by_kind(KIND_KB);
   if (dev) dev->rx_count++;
+  last_hid_rx_ms = millis();
   digitalWrite(LED_BUILTIN, LOW);
 
   KbReportChar* rc = kbFindReportCharByValueHandle(hvx->handle);
@@ -2045,8 +2265,30 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
 
 void periph_connect_callback(uint16_t conn_handle)
 {
+  int idx = pcMatchPeer(conn_handle);
+  if (ui_pc_pairing)
+  {
+    // PCペアリング中：新規を含め誰でも受付。接続毎にタイマー延長
+    ui_pc_pairing_since = millis();
+  }
+  else if (idx < 0)
+  {
+    Serial.println("Output: unbonded central, rejecting (PC pairing off)");
+    Bluefruit.disconnect(conn_handle);
+    return;
+  }
+  else if (pc_selected >= 0 && idx != pc_selected)
+  {
+    Serial.printf("Output: PC '%s' is not selected, rejecting\n", pc_list[idx].name);
+    Bluefruit.disconnect(conn_handle);
+    return;
+  }
+  else
+  {
+    pc_selected = idx;  // 接続してきたbond済みPCを自動選択
+  }
   periph_conn_handle = conn_handle;
-  Serial.println("Output: PC connected");
+  Serial.printf("Output: PC connected (bond idx=%d)\n", idx);
   // 広告側PPP(7.5ms)が無視され15msで張られるケースがあるため、
   // 接続後にL2CAPパラメータ更新で7.5msを再要求する（PCが拒否すれば現状維持）
   BLEConnection* conn = Bluefruit.Connection(conn_handle);
@@ -2104,7 +2346,11 @@ void loop()
       if (eink_enable)
       {
         eink_partial_count++;
-        einkUpdate(eink_partial_count >= 30 ? EINK_FULL : EINK_NORM);
+        // FULLは約4秒ブロッキングでHID中継が止まるので、
+        // 直近2秒に入力があった場合はNORMで済ませ次の沈静化で再判定する
+        bool want_full = eink_partial_count >= 30;
+        bool input_idle = (int32_t)(millis() - last_hid_rx_ms) >= 2000;
+        einkUpdate((want_full && input_idle) ? EINK_FULL : EINK_NORM);
       }
     }
   }
@@ -2121,21 +2367,29 @@ void loop()
     uint8_t ab = (digitalRead(PIN_ENC_A) ? 2 : 0) | (digitalRead(PIN_ENC_B) ? 1 : 0);
     enc_accum += tt[(enc_prev_ab << 2) | ab];
     enc_prev_ab = ab;
-    if (enc_accum >= 4)
+    if (enc_accum >= 4 || enc_accum <= -4)
     {
+      int dir = (enc_accum >= 4) ? 1 : -1;
       enc_accum = 0;
-      uint8_t n = ui_active_count();
-      if (n > 0) { ui_focus = (ui_focus + 1) % n; Serial.printf("UI: focus=%d\n", ui_focus); }
-    }
-    else if (enc_accum <= -4)
-    {
-      enc_accum = 0;
-      uint8_t n = ui_active_count();
-      if (n > 0) { ui_focus = (ui_focus + n - 1) % n; Serial.printf("UI: focus=%d\n", ui_focus); }
+      if (ui_mode == 1)
+      {
+        // PC選択モード：回転で即座に接続先を切替（フォーカス=選択が一体）
+        if (pc_count > 0)
+        {
+          pc_focus = (pc_focus + dir + pc_count) % pc_count;
+          pcSelect((uint8_t)pc_focus);
+        }
+      }
+      else
+      {
+        uint8_t n = ui_active_count();
+        if (n > 0) { ui_focus = (ui_focus + dir + n) % n; Serial.printf("UI: focus=%d\n", ui_focus); }
+      }
     }
   }
-  // エンコーダSW：25msデバウンス。短押し(<2s)=フォーカス機器のON/OFF、
-  // 長押し(2s)=ペアリングモード切替（新規HID受付窓、60秒で自動解除）
+  // エンコーダSW：25msデバウンス。
+  //   デバイスモード: 短押し=ON/OFF、長押し(2s)=デバイスペアリング切替
+  //   PC選択モード: 短押し=フォーカスPCへ切替、長押し(2s)=PCペアリング切替
   {
     bool raw = (digitalRead(PIN_ENC_SW) == LOW);
     if (raw != sw_raw_last) { sw_raw_last = raw; sw_change_at = millis(); }
@@ -2149,19 +2403,37 @@ void loop()
       }
       else if (!sw_long_fired && (int32_t)(millis() - sw_down_since) < 2000)
       {
-        int s = uiFocusSlot();
-        if (s >= 0) uiToggleSlot((uint8_t)s);
+        if (ui_mode == 1)
+        {
+          if (pc_focus >= 0 && pc_focus < (int8_t)pc_count) pcSelect((uint8_t)pc_focus);
+        }
+        else
+        {
+          int s = uiFocusSlot();
+          if (s >= 0) uiToggleSlot((uint8_t)s);
+        }
       }
     }
     if (sw_state && !sw_long_fired && (int32_t)(millis() - sw_down_since) >= 2000)
     {
       sw_long_fired = true;
-      uiSetPairing(!ui_pairing);
+      if (ui_mode == 1) uiSetPcPairing(!ui_pc_pairing);
+      else              uiSetPairing(!ui_pairing);
     }
   }
   // ペアリングモードのタイムアウト
   if (ui_pairing && (int32_t)(millis() - ui_pairing_since) >= UI_PAIRING_TIMEOUT_MS)
     uiSetPairing(false);
+  if (ui_pc_pairing && (int32_t)(millis() - ui_pc_pairing_since) >= UI_PAIRING_TIMEOUT_MS)
+    uiSetPcPairing(false);
+  // PC bond保存（遅延）後のリスト再スキャン＋接続中PCを選択状態に
+  if (pc_rescan_at && (int32_t)(millis() - pc_rescan_at) >= 0)
+  {
+    pc_rescan_at = 0;
+    pcScanBonds();
+    int idx = pcConnIndex();
+    if (idx >= 0) pc_selected = idx;
+  }
   // モード表示LED
   uiLedUpdate();
 
@@ -2418,22 +2690,33 @@ void loop()
     }
   }
 
-  // ボタン(D9)長押しでPC再ペアリング
-  if (digitalRead(PIN_BTN) == LOW) {
-    uint32_t press_start = millis();
-    while (digitalRead(PIN_BTN) == LOW) {
-      if (millis() - press_start >= 3000) {
-        Serial.println("BTN long press: PC pairing mode...");
-        Bluefruit.Advertising.stop();
-        delay(100);
-        Bluefruit.Periph.clearBonds();
-        startAdv();
-        while (digitalRead(PIN_BTN) == LOW) {
-          sd_app_evt_wait();
-        }
-        break;
+  // ボタン(D9)：25msデバウンス。短押し(<2s)=デバイス⇔PCモード切替、
+  // 長押し(2s)=PCペアリングモード切替（複数bond保持モデルではclearBondsしない）
+  {
+    static bool btn_last = false, btn_state = false;
+    static uint32_t btn_change_at = 0, btn_down_since = 0;
+    static bool btn_long_fired = false;
+    bool raw = (digitalRead(PIN_BTN) == LOW);
+    if (raw != btn_last) { btn_last = raw; btn_change_at = millis(); }
+    if (raw != btn_state && (int32_t)(millis() - btn_change_at) >= 25)
+    {
+      btn_state = raw;
+      if (btn_state)
+      {
+        btn_down_since = millis();
+        btn_long_fired = false;
       }
-      sd_app_evt_wait();
+      else if (!btn_long_fired)
+      {
+        ui_mode ^= 1;
+        Serial.printf("UI: mode=%s\n", ui_mode ? "PC" : "DEV");
+      }
+    }
+    if (btn_state && !btn_long_fired && (int32_t)(millis() - btn_down_since) >= 2000)
+    {
+      btn_long_fired = true;
+      Serial.println("BTN long press: PC pairing mode toggle");
+      uiSetPcPairing(!ui_pc_pairing);
     }
   }
 
