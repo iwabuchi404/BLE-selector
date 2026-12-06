@@ -27,7 +27,7 @@ BLEHidAdafruit outputHid;
 BLEDis bledis;
 
 // デバイス識別
-enum InputKind : uint8_t { KIND_UNKNOWN = 0, KIND_POP, KIND_MT750S, KIND_KB };
+enum InputKind : uint8_t { KIND_UNKNOWN = 0, KIND_POP, KIND_MT750S, KIND_KB, KIND_GP };
 
 struct InputDev {
   InputKind kind = KIND_UNKNOWN;
@@ -38,6 +38,7 @@ struct InputDev {
   bool      from_minimal_adv = false;  // ペイロード極小のconnectable広告経由の接続か
   uint8_t   addr[6] = {0,0,0,0,0,0};
   bool      enabled = true;            // OFFのときレポートを中継しない（エンコーダUI）
+  char      name[20] = {0};            // 広告/bond名（kind不明時の表示用）
 };
 
 static InputDev inputs[3];  // POP / MT750S / KB
@@ -118,6 +119,25 @@ static bool     sw_long_fired = false;
 static bool     ui_pairing = false;        // ペアリングモード（グローバル。新規HIDのみ受付）
 static uint32_t ui_pairing_since = 0;
 #define UI_PAIRING_TIMEOUT_MS 60000
+
+// --- ペアリング候補リスト（PCのBT設定画面風） ---
+// ペアリングモード中に見えたconnectable広告 + bond済み機器をリスト化。
+// 回転=フォーカス、短押し=ペアリング(未bond)/ペアリング解除(bond済)
+#define PCAND_MAX 12
+struct PairCand {
+  uint8_t  addr[6];
+  uint8_t  addr_type;
+  char     name[24];
+  int8_t   rssi;
+  bool     has_hid;      // 0x1812 UUIDを持つ広告を観測
+  bool     bonded;       // central bondファイル保有
+  bool     seen;         // この窓で広告を観測した
+};
+static PairCand pcand[PCAND_MAX];
+static uint8_t  pcand_cnt = 0;
+static int8_t   pcand_focus = 0;
+static int8_t   pcand_connecting = -1;   // 接続試行中の候補index（-1=なし）
+static uint32_t pcand_conn_since = 0;
 
 // --- PC選択モード：bondは複数保持・接続は1本 ---
 #define PC_LIST_MAX 5
@@ -235,8 +255,20 @@ static InputDev* dev_by_kind(InputKind k)
   return NULL;
 }
 
+static InputDev* dev_by_name(const char* n)
+{
+  if (!n || !n[0]) return NULL;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID &&
+        strncmp(inputs[i].name, n, sizeof(inputs[i].name)) == 0)
+      return &inputs[i];
+  }
+  return NULL;
+}
+
 // scan→connectの間でkindを引き継ぐ（名前ベースが最優先。probeはfallback）
 static volatile InputKind pending_kind = KIND_UNKNOWN;
+static char pending_name[20] = {0};    // 接続要求時の広告名（connect_callbackでslotへ転記）
 // MT750S quirk監視用：CCCD=0x0001確認後にHVXが来るか猶予観察する
 static uint16_t mt_quirk_watch_handle = BLE_CONN_HANDLE_INVALID;
 static uint32_t mt_quirk_watch_deadline = 0;
@@ -309,21 +341,34 @@ static bool minadv_blocked(const uint8_t* addr)
 // 遅延ペアリング用（directed接続で自動暗号化が来ない場合の一度だけ要求）
 static uint16_t pending_pair_handle = BLE_CONN_HANDLE_INVALID;
 static uint32_t pending_pair_deadline = 0;
+static uint8_t  pending_pair_retries = 0;   // 要求発行自体の失敗の連続リトライ上限
 // Central同時認証は1枠のみ（central_sec_count=1）のため直列化する
 static uint16_t pairing_active_handle = BLE_CONN_HANDLE_INVALID;
 
 // requestPairing相当をraw err付きで実行。戻り値：true=開始成功
-// secured済みチェックは呼び出し側で行うこと
-static bool requestPairingRaw(uint16_t conn_handle, InputKind kind)
+// 0x88/0x8A失敗時のリトライ段階を記録
+// pair_retry_stage: 同一リンク内リトライ用（既知kind機器）
+// pair_attempt_stage: リンク跨ぎリトライ用（UNKNOWN機器。
+//   クローン系は同リンクの2回目要求を無視するため切断→再接続で段階を進める）
+static uint8_t pair_retry_stage = 0;
+static uint8_t pair_attempt_stage = 0;
+
+static bool requestPairingRaw(uint16_t conn_handle, InputKind kind,
+                              bool force_legacy = false, bool no_bond = false,
+                              bool no_peer_keys = false)
 {
   BLEConnection* conn = Bluefruit.Connection(conn_handle);
   if (!conn) return false;
   // ライブラリ既定と同一のsec params（Just Works, bond）
   ble_gap_sec_params_t params = {};
-  params.bond = 1;
+  params.bond = no_bond ? 0 : 1;
   params.mitm = 0;
-  // ThinkBookはレガシーペアリング限定（lesc=0で成立実績あり）
-  params.lesc = (kind == KIND_KB) ? 0 : 1;
+  // ThinkBookはレガシーペアリング限定（lesc=0で成立実績あり）。
+  // 未知機器(KIND_UNKNOWN=候補選択経路等)もレガシーから始める：
+  // クローン系はSecure Connections非対応が多く、lesc=1だと
+  // peerパラメータをINVALID_PARAMS(0x8A)でローカル拒否する例がある(IINE)
+  // force_legacy: 0x88/0x8A拒否へのリトライ用
+  params.lesc = (kind == KIND_KB || kind == KIND_UNKNOWN || force_legacy) ? 0 : 1;
   params.keypress = 0;
   params.io_caps = BLE_GAP_IO_CAPS_NONE;
   params.oob = 0;
@@ -333,9 +378,16 @@ static bool requestPairingRaw(uint16_t conn_handle, InputKind kind)
   // ThinkBookにはidentity(IRK)を配布しない。
   // 配布するとキーボードが我々をresolving listに登録し、再接続時に
   // staticアドレスのCONNECT_INDを解決失敗で落とす（0x3E連発）ため
-  params.kdist_own.id = (kind == KIND_KB) ? 0 : 1;
-  params.kdist_peer.enc = 1;
-  params.kdist_peer.id = 1;
+  // 未知機器もid=0で試す：IRK配布を受け付けない安価なクローンがあり、
+  // peerのparams応答がINVALID_PARAMS(0x8A)で落ちる例がある(IINE)
+  params.kdist_own.id = (kind == KIND_KB || kind == KIND_UNKNOWN) ? 0 : 1;
+  // kdistのsign/linkフィールドはこのSoftDeviceで非対応：
+  // 設定するとsd_ble_gap_authenticate自体がNOT_SUPPORTED(err=6)を返す
+  // no_peer_keys: peerに一切鍵を要求しない。peerがresponseで
+  // sign/link等の非対応キー配布を宣言していてもマスクされて握り潰せる
+  // (0x8A INVALID_PARAMS対策)。central側は自分のLTKを配るので再接続は可能
+  params.kdist_peer.enc = no_peer_keys ? 0 : 1;
+  params.kdist_peer.id  = no_peer_keys ? 0 : 1;
   uint32_t err = sd_ble_gap_authenticate(conn_handle, &params);
   Serial.printf("PairReq h=%u raw err=%lu (0x%02lX) t=%lu\n",
                 conn_handle, err, err, millis());
@@ -347,6 +399,26 @@ static uint32_t pending_setup_deadline = 0;
 // 分類遅延用（UNKNOWN-kindは他リンクのGATTと競合するため1.5秒待ってから解決）
 static uint16_t pending_classify_handle = BLE_CONN_HANDLE_INVALID;
 static uint32_t pending_classify_deadline = 0;
+static bool     pending_classify_unsec = false;  // 未暗号化リンクでの分類を許可
+// 未暗号化GATTが通った機器名（ペアリング要求をスキップする）。RPAでアドレスが
+// 回る機器向けに名前キーで管理する（ランタイムのみ、永続化しない）
+static char     nopair_names[4][20];
+static int      nopair_cnt = 0;
+static bool nopair_lookup(const char* n)
+{
+  if (!n || !n[0]) return false;
+  for (int i = 0; i < nopair_cnt; i++)
+    if (strncmp(n, nopair_names[i], sizeof(nopair_names[i])) == 0) return true;
+  return false;
+}
+static void nopair_add(const char* n)
+{
+  if (!n || !n[0] || nopair_lookup(n) || nopair_cnt >= 4) return;
+  strncpy(nopair_names[nopair_cnt], n, sizeof(nopair_names[0]) - 1);
+  nopair_names[nopair_cnt][sizeof(nopair_names[0]) - 1] = 0;
+  nopair_cnt++;
+  Serial.printf("NoPair: registered \"%s\" (unencrypted GATT ok)\n", n);
+}
 // initiatorタイムアウト用（connect要求が成立しない場合の取消）
 static bool connect_req_pending = false;
 static uint32_t connect_req_deadline = 0;
@@ -564,6 +636,7 @@ KbReportChar* kbFindReportCharByValueHandle(uint16_t handle);
 KbReportIdInfo* kbFindReportIdInfo(uint8_t report_id);
 void kbDisconnectReset(void);
 static int uiFocusSlot(void);
+static bool gpDiscoverStart(uint16_t conn_handle);
 
 // --- E-Ink表示 ---
 // 接続状態のシグネチャ（kind×接続有無×PCリンク×UI状態）を計算。変化検出に使う
@@ -580,14 +653,30 @@ static uint32_t einkComputeSig(void)
   sig = sig * 8 + (ui_pc_pairing ?
       (uint32_t)((UI_PAIRING_TIMEOUT_MS - (millis() - ui_pc_pairing_since)) / 10000 + 1) : 0);
   for (uint8_t i = 0; i < 3; i++)
+  {
     sig = sig * 33 + (uint32_t)inputs[i].kind * 8 +
           (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID ? 4 : 0) +
           (inputs[i].enabled ? 2 : 0);
+    for (const char* p = inputs[i].name; *p; p++) sig = sig * 33 + (uint8_t)*p;
+  }
   // PC bondリスト（名前の軽量ハッシュ）
   uint32_t ph = pc_count;
   for (uint8_t i = 0; i < pc_count; i++)
     for (const char* p = pc_list[i].name; *p; p++) ph = ph * 31 + (uint8_t)*p;
   sig = sig * 131 + ph;
+  // ペアリング候補リスト
+  if (ui_pairing)
+  {
+    uint32_t ch = pcand_cnt + (uint32_t)(pcand_focus + 1) * 8 +
+                  (uint32_t)(pcand_connecting + 1) * 64;
+    for (uint8_t i = 0; i < pcand_cnt; i++)
+    {
+      for (uint8_t k = 0; k < 6; k++) ch = ch * 33 + pcand[i].addr[k];
+      for (const char* p = pcand[i].name; *p; p++) ch = ch * 33 + (uint8_t)*p;
+      ch += pcand[i].bonded ? 7 : 1;
+    }
+    sig = sig * 131 + ch;
+  }
   return sig;
 }
 
@@ -597,7 +686,7 @@ static int pcConnIndex(void);
 // 状態画面描画（横置き 250x122）。接続中デバイスのみリスト表示
 static void einkDrawStatus(void)
 {
-  static const char* kind_name[] = { "HID?", "POP", "MT750S", "ThinkBook" };
+  static const char* kind_name[] = { "HID?", "POP", "MT750S", "ThinkBook", "Gamepad" };
   uiFocusSlot();  // 接続数変動でui_focusがはみ出していたらクランプ
   eink.setRotation(1);
   eink.setFont(&FreeMonoBold9pt7b);
@@ -616,6 +705,48 @@ static void einkDrawStatus(void)
     eink.print(buf);
   }
   eink.drawFastHLine(0, 24, eink.width(), GxEPD_BLACK);
+
+  if (ui_pairing && ui_mode == 0)
+  {
+    // --- ペアリング候補リスト（PCのBT設定画面風） ---
+    if (pcand_focus >= (int8_t)pcand_cnt) pcand_focus = pcand_cnt - 1;
+    if (pcand_focus < 0) pcand_focus = 0;
+    int start = 0;
+    if ((int8_t)pcand_cnt > 3 && pcand_focus >= 2)
+      start = min(pcand_focus - 1, (int8_t)pcand_cnt - 3);
+    uint8_t prow = 0;
+    for (uint8_t i = start; i < pcand_cnt && prow < 3; i++, prow++)
+    {
+      int y = 50 + prow * 22;
+      bool foc = (i == pcand_focus);
+      uint16_t fg = foc ? GxEPD_WHITE : GxEPD_BLACK;
+      if (foc)
+      {
+        eink.fillRect(0, y - 14, eink.width(), 20, GxEPD_BLACK);
+        eink.setTextColor(GxEPD_WHITE);
+      }
+      if (pcand[i].bonded) eink.fillCircle(12, y - 5, 4, fg);
+      else                 eink.drawCircle(12, y - 5, 4, fg);
+      eink.setCursor(24, y);
+      if (pcand[i].name[0]) eink.print(pcand[i].name);
+      else eink.printf("%02X:%02X:%02X:%02X",
+                       pcand[i].addr[5], pcand[i].addr[4],
+                       pcand[i].addr[3], pcand[i].addr[2]);
+      if ((int8_t)i == pcand_connecting) eink.print(" >>");
+      if (foc) eink.setTextColor(GxEPD_BLACK);
+    }
+    if (pcand_cnt == 0)
+    {
+      eink.setCursor(24, 50);
+      eink.print("SCANNING...");
+    }
+    eink.setCursor(24, 116);
+    if (pcand_cnt > 0)
+      eink.print(pcand[pcand_focus].bonded ? "PUSH: UNPAIR" : "PUSH: PAIR");
+    else
+      eink.print("TURN:SELECT");
+    return;
+  }
 
   if (ui_mode == 1)
   {
@@ -670,7 +801,9 @@ static void einkDrawStatus(void)
     }
     eink.fillCircle(12, y - 5, 4, fg);
     eink.setCursor(24, y);
-    eink.print(kind_name[inputs[i].kind & 3]);
+    // 接続時に取得した広告/bond名を優先表示（候補リストと同じ名前になる）
+    if (inputs[i].name[0]) eink.print(inputs[i].name);
+    else eink.print(inputs[i].kind <= KIND_GP ? kind_name[inputs[i].kind] : "HID?");
     if (!inputs[i].enabled) eink.print(" OFF");
     if (foc) eink.setTextColor(GxEPD_BLACK);
     row++;
@@ -776,8 +909,123 @@ static void uiToggleSlot(uint8_t i)
   Serial.printf("UI: slot %d enabled=%d\n", i, dev->enabled);
 }
 
+// --- ペアリング候補リスト操作 ---
+
+// central bond済み機器を候補リストへシード（ペアリング解除対象として表示）
+static void pcandSeedBonds(void)
+{
+  Adafruit_LittleFS_Namespace::File dir(InternalFS);
+  if (!dir.open(BOND_DIR_CNTR, Adafruit_LittleFS_Namespace::FILE_O_READ)) return;
+  Adafruit_LittleFS_Namespace::File file(InternalFS);
+  while (pcand_cnt < PCAND_MAX &&
+         (file = dir.openNextFile(Adafruit_LittleFS_Namespace::FILE_O_READ)))
+  {
+    if (!file.isDirectory())
+    {
+      int keylen = file.read();
+      if (keylen == (int)sizeof(bond_keys_t))
+      {
+        bond_keys_t keys;
+        file.read((uint8_t*)&keys, keylen);
+        int nlen = file.read();
+        PairCand* c = &pcand[pcand_cnt++];
+        memset(c, 0, sizeof(*c));
+        memcpy(c->addr, keys.peer_id.id_addr_info.addr, 6);
+        c->addr_type = keys.peer_id.id_addr_info.addr_type;
+        c->bonded = true;
+        if (nlen > 0)
+        {
+          int rd = nlen < (int)sizeof(c->name) ? nlen : (int)sizeof(c->name) - 1;
+          file.read((uint8_t*)c->name, rd);
+          c->name[sizeof(c->name) - 1] = 0;
+        }
+      }
+    }
+    file.close();
+  }
+  dir.close();
+}
+
+// ペアリング中に観測した広告を候補リストへ登録/更新
+static void pcandUpsert(const ble_gap_evt_adv_report_t* report, const char* name, bool has_hid)
+{
+  const uint8_t* a = report->peer_addr.addr;
+  for (uint8_t i = 0; i < pcand_cnt; i++)
+  {
+    if (memcmp(pcand[i].addr, a, 6) == 0)
+    {
+      if (name[0]) {
+        strncpy(pcand[i].name, name, sizeof(pcand[i].name) - 1);
+        pcand[i].name[sizeof(pcand[i].name) - 1] = 0;
+      }
+      pcand[i].rssi = report->rssi;
+      pcand[i].has_hid |= has_hid;
+      pcand[i].seen = true;
+      return;
+    }
+  }
+  // アドレス不一致でも名前一致なら既存エントリを更新（RPA機器対応）
+  if (name[0])
+  {
+    for (uint8_t i = 0; i < pcand_cnt; i++)
+    {
+      if (pcand[i].name[0] && strcmp(pcand[i].name, name) == 0)
+      {
+        pcand[i].rssi = report->rssi;
+        pcand[i].has_hid |= has_hid;
+        pcand[i].seen = true;
+        if (!pcand[i].bonded) {   // bond済みのaddrはidentity=bond削除キーなので維持
+          memcpy(pcand[i].addr, a, 6);
+          pcand[i].addr_type = report->peer_addr.addr_type;
+        }
+        return;
+      }
+    }
+  }
+  if (pcand_cnt >= PCAND_MAX) return;
+  PairCand* c = &pcand[pcand_cnt++];
+  memset(c, 0, sizeof(*c));
+  memcpy(c->addr, a, 6);
+  c->addr_type = report->peer_addr.addr_type;
+  strncpy(c->name, name, sizeof(c->name) - 1);
+  c->rssi = report->rssi;
+  c->has_hid = has_hid;
+  c->seen = true;
+}
+
+// 短押しアクション：未bond→接続+ペアリング、bond済→ペアリング解除
+static void pcandAction(uint8_t i)
+{
+  if (i >= pcand_cnt) return;
+  PairCand* c = &pcand[i];
+  if (c->bonded)
+  {
+    char fname[64];
+    snprintf(fname, sizeof(fname), BOND_FNAME_CNTR,
+             c->addr[0], c->addr[1], c->addr[2],
+             c->addr[3], c->addr[4], c->addr[5]);
+    InternalFS.remove(fname);
+    Serial.printf("UI: unpair %s (\"%s\")\n", fname, c->name);
+    for (uint8_t k = 0; k < 3; k++)
+      if (inputs[k].conn_handle != BLE_CONN_HANDLE_INVALID &&
+          memcmp(inputs[k].addr, c->addr, 6) == 0)
+        Bluefruit.disconnect(inputs[k].conn_handle);
+    memmove(&pcand[i], &pcand[i + 1], (pcand_cnt - i - 1) * sizeof(PairCand));
+    pcand_cnt--;
+    if (pcand_focus >= (int8_t)pcand_cnt) pcand_focus = pcand_cnt - 1;
+    if (pcand_focus < 0) pcand_focus = 0;
+    return;
+  }
+  pcand_connecting = (int8_t)i;
+  pcand_conn_since = millis();
+  pair_attempt_stage = 0;         // 新候補選択 → リトライステージをリセット
+  ui_pairing_since = millis();   // 選択操作で窓を延長
+  Serial.printf("UI: pairing target \"%s\" - waiting for adv...\n",
+                c->name[0] ? c->name : "(unnamed)");
+}
+
 // 長押し：グローバルペアリングモードのON/OFF。
-// ON中は未知HIDデバイスの新規接続を受け付け、60秒または再長押しで解除
+// ON中は候補リストを走査表示し、60秒または再長押しで解除
 static void uiSetPairing(bool on)
 {
   if (on == ui_pairing) return;
@@ -786,10 +1034,17 @@ static void uiSetPairing(bool on)
   if (on)
   {
     nbad_clear();  // 過去にスキップした未知HIDの再試行を許可
-    Serial.printf("UI: pairing mode ON (free slot=%d)\n", (int)uiFreeSlot());
+    pcand_cnt = 0;
+    pcand_focus = 0;
+    pcand_connecting = -1;
+    memset(pcand, 0, sizeof(pcand));
+    pcandSeedBonds();
+    Serial.printf("UI: pairing mode ON (free slot=%d, bonded cand=%u)\n",
+                  (int)uiFreeSlot(), pcand_cnt);
   }
   else
   {
+    pcand_connecting = -1;
     Serial.println("UI: pairing mode OFF");
   }
 }
@@ -1011,6 +1266,9 @@ void setup()
   Bluefruit.Scanner.setInterval(160, 80);
   // ThinkBookはScan Responseに名前/HID UUIDを置くためActive scan必須
   Bluefruit.Scanner.useActiveScan(true);
+  // 1M PHYに限定：Coded PHY上ではSMPペアリングがNOT_SUPPORTEDで失敗する
+  // ため（PHY_AUTOでCoded接続されるとペアリング不能になる）
+  Bluefruit.Scanner.getParams()->scan_phys = BLE_GAP_PHY_1MBPS;
   Bluefruit.Scanner.start(0);
 
   pinMode(PIN_BTN, INPUT_PULLUP);
@@ -1070,6 +1328,8 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
   uint8_t  i    = 0;
   bool has_hid = false;
   char name[64] = "";
+  uint16_t adv_uuids[8];
+  uint8_t  adv_nuuids = 0;
 
   while (i < len)
   {
@@ -1079,10 +1339,11 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
 
     if (field_type == 0x02 || field_type == 0x03)
     {
-      for (uint8_t j = 0; j < field_len - 1; j += 2)
+      for (uint8_t j = 0; j + 1 < field_len; j += 2)
       {
         uint16_t uuid = data[i + 2 + j] | (data[i + 2 + j + 1] << 8);
         if (uuid == 0x1812) has_hid = true;
+        if (adv_nuuids < 8) adv_uuids[adv_nuuids++] = uuid;
       }
     }
     else if (field_type == 0x08 || field_type == 0x09)
@@ -1098,13 +1359,66 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
 
   if (has_hid) scan_adv_hid++;
 
+  // ペアリングモード中：connectable広告とSCAN_RSPを候補リストへ登録。
+  // SCAN_RSPにはconnectableフラグが無いが、名前等はそこに載る機器がある(IINE等)
+  // 自動接続はしない — ユーザが候補を選択(短押し)してから接続する。
+  // 他者宛directed広告は除外
+  if (ui_pairing && (report->type.connectable != 0 || report->type.scan_response))
+  {
+    bool dir_other = report->type.directed &&
+        memcmp(report->direct_addr.addr, Bluefruit.getAddr().addr, 6) != 0;
+    if (!dir_other)
+    {
+      pcandUpsert(report, name, has_hid);
+      // 選択済み候補がconnectable広告を再送信したら接続（アドレス一致 or 名前一致でRPAも追従）
+      if (report->type.connectable != 0 &&
+          pcand_connecting >= 0 && pcand_connecting < (int8_t)pcand_cnt)
+      {
+        PairCand* t = &pcand[pcand_connecting];
+        bool addr_match = memcmp(report->peer_addr.addr, t->addr, 6) == 0;
+        bool name_match = name[0] && t->name[0] && strcmp(name, t->name) == 0;
+        // 既に接続中/接続要求中の同一機器はスキップ（ペアリングリトライは
+        // 切断→再接続で進めるため、武装は維持してconnect要求のみ抑制する）
+        bool already = connect_req_pending ||
+                       (t->name[0] && dev_by_name(t->name) != NULL);
+        // スロット満杯で接続するとslot未割当の孤児リンクが
+        // Central枠を食いつぶすため接続しない
+        if ((addr_match || name_match) && !already && uiFreeSlot())
+        {
+          Serial.printf("Pairing: connecting to \"%s\" (phy=%u aux=%u) adv_name=\"%s\" addr=%02X:%02X:%02X:%02X:%02X:%02X\n",
+                        t->name[0] ? t->name : "(unnamed)",
+                        (unsigned)report->primary_phy, (unsigned)report->secondary_phy,
+                        name,
+                        report->peer_addr.addr[0], report->peer_addr.addr[1],
+                        report->peer_addr.addr[2], report->peer_addr.addr[3],
+                        report->peer_addr.addr[4], report->peer_addr.addr[5]);
+          // pcand_connectingは維持：ペアリング失敗→切断→再接続で
+          // pair_attempt_stageを進めるリトライサイクルに必要
+          // 名前からkind解決（ThinkBook等のkind別ペアリングパラメータに必要）
+          // 実広告名を優先：モードで名前が変わる機器(Xbox Wireless Controller等)の
+          // kind解決は保存名よりライブ名が正しい
+          pending_kind = classify_name(name[0] ? name : t->name);
+          pending_minimal_adv = false;
+          strncpy(pending_name, name[0] ? name : t->name, sizeof(pending_name) - 1);
+          pending_name[sizeof(pending_name) - 1] = 0;
+          memcpy(pending_target_addr, report->peer_addr.addr, 6);
+          pending_target_valid = true;
+          connect_req_pending = true;
+          connect_req_deadline = millis() + 6000;
+          Bluefruit.Central.connect(report);
+          return;
+        }
+      }
+    }
+  }
+
   if (!has_hid)
   {
+    uint8_t* addr = report->peer_addr.addr;
     // フィールドをほぼ持たないconnectable広告はbond済み機器の再接続burstの
     // 可能性がある（ThinkBookはこの形で再接続する）。学習テーブルでkind解決を試みる
     if (report->type.connectable != 0 && len <= 2)
     {
-      uint8_t* addr = report->peer_addr.addr;
       // 真のdirected広告なら宛先を確認：他者宛てへの接続は0x3E即死するため接続しない
       if (report->type.directed)
       {
@@ -1134,12 +1448,31 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
                     (int)report->type.directed);
       pending_kind = k;
       pending_minimal_adv = true;
+      pending_name[0] = 0;
       memcpy(pending_target_addr, addr, 6);
       pending_target_valid = true;
       connect_req_pending = true;
       connect_req_deadline = millis() + 6000;
       Bluefruit.Central.connect(report);
       return;
+    }
+    // 診断: ペアリング中は非HIDのconnectable広告をアドレス毎に一度だけログ
+    if (ui_pairing && report->type.connectable != 0)
+    {
+      static uint8_t plog_seen[16][6];
+      static uint8_t plog_n = 0;
+      bool dup = false;
+      for (uint8_t k = 0; k < plog_n; k++)
+        if (memcmp(plog_seen[k], addr, 6) == 0) { dup = true; break; }
+      if (!dup)
+      {
+        if (plog_n < 16) memcpy(plog_seen[plog_n++], addr, 6);
+        Serial.printf("ADV any %02X:%02X:%02X:%02X:%02X:%02X len=%u rssi=%d name=\"%s\" uuids=",
+                      addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+                      len, report->rssi, name);
+        for (uint8_t k = 0; k < adv_nuuids; k++) Serial.printf("%04X ", adv_uuids[k]);
+        Serial.println();
+      }
     }
     Bluefruit.Scanner.resume();
     return;
@@ -1174,21 +1507,6 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
     }
     if (kind == KIND_UNKNOWN)
     {
-      // ペアリングモード中は未知HIDも新規デバイスとして接続を試みる
-      if (ui_pairing && report->type.connectable != 0 && uiFreeSlot() &&
-          !pen_match(addr) && !addr_busy(addr))
-      {
-        Serial.printf("ADV unknown-HID %02X:%02X:%02X:%02X:%02X:%02X name=\"%s\" -> Connecting (pairing mode)\n",
-                      addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], name);
-        pending_kind = KIND_UNKNOWN;
-        pending_minimal_adv = false;
-        memcpy(pending_target_addr, addr, 6);
-        pending_target_valid = true;
-        connect_req_pending = true;
-        connect_req_deadline = millis() + 6000;
-        Bluefruit.Central.connect(report);
-        return;
-      }
       // 未知HIDはログしてスルー（内訳特定用）
       Serial.printf("ADV unknown-HID %02X:%02X:%02X:%02X:%02X:%02X RSSI=%d name=\"%s\"\n",
                     addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
@@ -1221,6 +1539,8 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
   seen_learn(report->peer_addr.addr, kind);
   pending_kind = kind;
   pending_minimal_adv = false;  // 名前つきはgeneral扱い（stale残留防止）
+  strncpy(pending_name, name, sizeof(pending_name) - 1);
+  pending_name[sizeof(pending_name) - 1] = 0;
   memcpy(pending_target_addr, report->peer_addr.addr, 6);
   pending_target_valid = true;
   connect_req_pending = true;
@@ -1233,6 +1553,7 @@ void connect_callback(uint16_t conn_handle)
   BLEConnection* conn = Bluefruit.Connection(conn_handle);
   connect_req_pending = false;
   pending_target_valid = false;
+  pair_retry_stage = 0;   // 新リンクはリトライ段階をリセット
   Serial.printf("Input: Connected (bonded=%d secured=%d)\n",
                 conn->bonded() ? 1 : 0, conn->secured() ? 1 : 0);
 
@@ -1249,6 +1570,7 @@ void connect_callback(uint16_t conn_handle)
     // 3秒待っても暗号化されなければ一度だけ要求する（遅延ペアリング）
     pending_pair_handle = conn_handle;
     pending_pair_deadline = millis() + 3000;
+    pending_pair_retries = 8;
   }
   else
   {
@@ -1259,19 +1581,35 @@ void connect_callback(uint16_t conn_handle)
       Serial.println("Input: pairing in progress elsewhere, deferring...");
       pending_pair_handle = conn_handle;
       pending_pair_deadline = millis() + 2000;
+      pending_pair_retries = 8;
     }
     else if (conn->secured())
     {
       Serial.println("Input: already secured");
     }
+    else if (nopair_lookup(pending_name))
+    {
+      // 未暗号化GATTが通る既知機器：ペアリング要求を飛ばして直接分類
+      Serial.printf("Input: \"%s\" is no-pair known, classifying unsecured\n",
+                    pending_name);
+      pending_classify_handle = conn_handle;
+      pending_classify_deadline = millis() + 500;
+      pending_classify_unsec = true;
+    }
     else
     {
-      Serial.printf("Input: Requesting pairing (pair-first, kind=%d)\n", (int)pending_kind);
-      if (!requestPairingRaw(conn_handle, pending_kind))
+      Serial.printf("Input: Requesting pairing (pair-first, kind=%d stage=%u)\n",
+                    (int)pending_kind, pair_attempt_stage);
+      // UNKNOWN機器はリンク跨ぎリトライ段階を適用：
+      //  stage0=通常  stage1=kdist_peer=0  stage2=bond=0+kdist_peer=0
+      bool npk = (pending_kind == KIND_UNKNOWN) && (pair_attempt_stage >= 1);
+      bool nb  = (pending_kind == KIND_UNKNOWN) && (pair_attempt_stage >= 2);
+      if (!requestPairingRaw(conn_handle, pending_kind, false, nb, npk))
       {
         Serial.println("Input: pair request failed, retry in 2s");
         pending_pair_handle = conn_handle;
         pending_pair_deadline = millis() + 2000;
+        pending_pair_retries = 8;
       }
       else
       {
@@ -1300,6 +1638,9 @@ void connect_callback(uint16_t conn_handle)
       if (inputs[i].conn_handle == BLE_CONN_HANDLE_INVALID && inputs[i].kind == KIND_UNKNOWN) {
         inputs[i].conn_handle = conn_handle;
         inputs[i].from_minimal_adv = from_minimal_adv;
+        strncpy(inputs[i].name, pending_name, sizeof(inputs[i].name) - 1);
+        inputs[i].name[sizeof(inputs[i].name) - 1] = 0;
+        pending_name[0] = 0;
         // ペアリングモード中の新規接続は窓を延長（複数台の連続ペアリング用）
         if (ui_pairing) ui_pairing_since = millis();
         memcpy(inputs[i].addr, pending_target_addr, 6);
@@ -1373,6 +1714,12 @@ void connection_secured_callback(uint16_t conn_handle)
     pending_classify_handle = conn_handle;
     pending_classify_deadline = millis() + 1500;
     Serial.println("Kind UNKNOWN: classification deferred 1.5s");
+    return;
+  }
+  if (kind == KIND_GP) {
+    // GP汎用ディスカバリで分類済み。setup_link_by_kindに流すと
+    // MT750S扱いで誤setupされるためここで止める
+    Serial.println("Kind GP: already classified, skipping setup");
     return;
   }
   Serial.printf("Kind from ADV name: %d (probe skipped)\n", (int)kind);
@@ -1525,6 +1872,11 @@ void pair_complete_callback(uint16_t conn_handle, uint8_t auth_status)
   InputDev* dev = dev_by_handle(conn_handle);
   if (dev) dev->fresh_pairing = false;
 
+  if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS)
+  {
+    pair_attempt_stage = 0;   // 成功 → リンク跨ぎステージリセット
+    pcand_connecting = -1;    // 候補接続解除（ペアリング成功）
+  }
   if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS && conn->bonded())
   {
     // fresh pair確定。重いHOGP setupはloopに委譲（callback内ブロック回避）。
@@ -1541,6 +1893,47 @@ void pair_complete_callback(uint16_t conn_handle, uint8_t auth_status)
       Serial.printf("Pair status 0x%02X but secured: proceeding to setup\n", auth_status);
       pending_setup_handle = conn_handle;
       pending_setup_deadline = millis() + 300;
+      return;
+    }
+    // 0x88(UNSPECIFIED)/0x8A(INVALID_PARAMS)への対応：
+    // UNKNOWN機器(候補選択経由の未知HID)は同リンクの再要求をpeerが無視する
+    // ことが多い(IINE実績)ので、切断して新リンクで次ステージを試す
+    if ((auth_status == 0x88 || auth_status == 0x8A) &&
+        dev && dev->kind == KIND_UNKNOWN)
+    {
+      // stage0=通常 stage1=kdist_peer=0 stage2=bond=0+kdist_peer=0。
+      // stage2以降はパラメータが同一のため2で打ち止め
+      if (pair_attempt_stage < 2)
+      {
+        pair_attempt_stage++;
+        Serial.printf("Pair 0x%02X: disconnect -> next connect uses stage %u\n",
+                      auth_status, pair_attempt_stage);
+        Bluefruit.disconnect(conn_handle);
+        return;
+      }
+      // 全ステージ失敗 → 候補接続を解除して未暗号化ディスカバリへ
+      pcand_connecting = -1;
+    }
+    // 既知kind機器は同一リンク内で1度だけlegacyリトライ
+    // 0x01(SMPタイムアウト)後は同一リンクのSMPがSD側で禁止されるため再要求しない
+    if ((auth_status == 0x88 || auth_status == 0x8A) && pair_retry_stage < 1)
+    {
+      pair_retry_stage = 1;
+      Serial.printf("Pair 0x%02X: retrying with lesc=0 (legacy)\n", auth_status);
+      if (requestPairingRaw(conn_handle, dev ? dev->kind : KIND_UNKNOWN, true, false))
+        return;
+      Serial.println("Pair retry rejected by SD (link SMP-blocked)");
+    }
+    // 未知機器は最終手段として未暗号化GATTディスカバリを試す。
+    // 安価なクローンはSMPペアリング自体を拒否するが暗号化無しで
+    // GATT読み書きが通るものがある（IINE等）。駄目ならloop側で切断される
+    if (dev && dev->kind == KIND_UNKNOWN)
+    {
+      Serial.printf("Pair FAILED (0x%02X): trying unencrypted GATT discovery...\n",
+                    auth_status);
+      pending_classify_handle = conn_handle;
+      pending_classify_deadline = millis() + 500;
+      pending_classify_unsec = true;
       return;
     }
     Serial.printf("Pair FAILED (status=0x%02X), disconnecting to fail fast\n", auth_status);
@@ -1566,6 +1959,22 @@ static void runDeferredSetup(uint16_t conn_handle)
   // scan時のkindがあれば使い、なければprobe
   InputKind kind = (dev && dev->kind != KIND_UNKNOWN) ? dev->kind : KIND_UNKNOWN;
   if (kind == KIND_UNKNOWN) {
+    // GPディスカバリ進行中ならprobeとのGATT競合を避ける
+    int gpbusy = gpBusy(conn_handle);   // 1=このリンクで実行中 2=他リンクで実行中
+    if (gpbusy == 1)
+    {
+      Serial.println("Deferred setup: gp discovery running, skipped");
+      return;
+    }
+    if (gpbusy == 2)
+    {
+      pending_setup_handle = conn_handle;
+      pending_setup_deadline = millis() + 1500;
+      Serial.println("Deferred setup: gp busy, retry in 1.5s");
+      return;
+    }
+    // 未知HIDは汎用HOGPディスカバリで分類（gamepad検出含む）。非同期なのでここで返る
+    if (gpDiscoverStart(conn_handle)) return;
     kind = probe_kind(conn_handle);
   }
   // kind確定済みの非KBはsecured側でsetup済み。KBはsecured側では
@@ -1577,18 +1986,464 @@ static void runDeferredSetup(uint16_t conn_handle)
   setup_link_by_kind(conn_handle, kind, false, true);
 }
 
+// =========================================================================
+// 汎用HOGPディスカバリ（kind=UNKNOWNで接続したHIDデバイス用）
+//   0x1812探索 → char列挙 → ReportRef/CCCD解決 → ReportMap読出+hexdump
+//   → gamepad usage検出 → InputレポートCCCD有効化
+// 非同期ステートマシン：ble_event_callbackのGATTCイベントで駆動する。
+// =========================================================================
+enum GpDiscState : uint8_t {
+  GP_DISC_IDLE = 0,
+  GP_DISC_SVC,       // primary service 0x1812
+  GP_DISC_CHAR,      // 全characteristic列挙
+  GP_DISC_DESC,      // Report char毎のdescriptor列挙（CCCD 0x2902 / ReportRef 0x2908）
+  GP_DISC_REFREAD,   // ReportRef(0x2908)読出 → report_id/type
+  GP_DISC_MAP,       // Report Map(0x2A4B)ロングリード
+  GP_DISC_ENABLE     // InputレポートのCCCD=1書込
+};
+
+#define GP_MAX_REPORT_CHARS 12
+#define GP_MAX_DECLS        48
+#define GP_MAP_BUF_SIZE     768
+
+struct GpCharInfo {
+  uint16_t decl;         // characteristic declaration handle
+  uint16_t value;        // value handle
+  uint16_t cccd;         // 0x2902 (0=なし)
+  uint16_t ref;          // 0x2908 Report Reference handle
+  uint8_t  report_id;
+  uint8_t  report_type;  // 1=INPUT 2=OUTPUT 3=FEATURE
+};
+
+static uint8_t   gp_state = GP_DISC_IDLE;
+static uint16_t  gp_conn = BLE_CONN_HANDLE_INVALID;
+static uint32_t  gp_deadline = 0;
+static uint16_t  gp_svc_start = 0, gp_svc_end = 0;
+static GpCharInfo gp_chars[GP_MAX_REPORT_CHARS];
+static uint8_t   gp_char_cnt = 0;
+static uint16_t  gp_decls[GP_MAX_DECLS];   // 全char declaration handle（desc範囲の境界用）
+static uint8_t   gp_decl_cnt = 0;
+static uint8_t   gp_stage_idx = 0;
+static uint16_t  gp_map_handle = 0;
+static uint8_t   gp_map[GP_MAP_BUF_SIZE];
+static uint16_t  gp_map_len = 0, gp_map_off = 0;
+static bool      gp_finish_pending = false;
+static uint8_t   gp_hvx_log = 0;
+
+// ベンダー独自プロトコル解析用スニッファ：
+// 標準HID charが無い機器(IINE等)では、notify可能な全charのCCCDを有効化して
+// 生データをダンプする（フォーマット解析の第一歩）
+struct SniffChar { uint16_t decl; uint16_t value; };
+#define SNIFF_MAX 12
+static SniffChar sniff_list[SNIFF_MAX];
+static uint8_t   sniff_cnt = 0;
+static uint16_t  sniff_conn = BLE_CONN_HANDLE_INVALID;   // スニッファが有効な接続
+static uint16_t  sniff_log = 0;                          // ダンプ済みHVX数上限管理
+
+static void gpAbort(const char* why)
+{
+  Serial.printf("GP: abort (%s)\n", why);
+  gp_state = GP_DISC_IDLE;
+  gp_conn = BLE_CONN_HANDLE_INVALID;
+}
+
+// GPディスカバリ実行中チェック（同時GATTオペレーションによる応答混入を防ぐ）
+// 0=idle 1=このリンクで実行中 2=他リンクで実行中
+static int gpBusy(uint16_t conn_handle)
+{
+  if (gp_state == GP_DISC_IDLE) return 0;
+  return (gp_conn == conn_handle) ? 1 : 2;
+}
+
+static bool gpDiscoverStart(uint16_t conn_handle)
+{
+  if (gp_state != GP_DISC_IDLE) return false;
+  gp_conn = conn_handle;
+  gp_deadline = millis() + 10000;
+  gp_svc_start = gp_svc_end = 0;
+  gp_char_cnt = gp_decl_cnt = gp_stage_idx = 0;
+  gp_map_handle = 0;
+  gp_map_len = gp_map_off = 0;
+  gp_finish_pending = false;
+  gp_hvx_log = 0;
+  sniff_cnt = 0;
+  sniff_log = 0;
+  memset(gp_chars, 0, sizeof(gp_chars));
+  // Xbox系コントローラー等はHIDサービスをセカンダリで公開するため、
+  // サービス探索はせず全ハンドル範囲でcharacteristicを直接列挙する
+  gp_svc_start = 1;
+  gp_svc_end = 0xFFFF;
+  gp_state = GP_DISC_CHAR;
+  ble_gattc_handle_range_t hr;
+  hr.start_handle = 1;
+  hr.end_handle = 0xFFFF;
+  uint32_t err = sd_ble_gattc_characteristics_discover(conn_handle, &hr);
+  if (err) {
+    Serial.printf("GP: char discover req failed err=%lu\n", (unsigned long)err);
+    gp_state = GP_DISC_IDLE;
+    gp_conn = BLE_CONN_HANDLE_INVALID;
+    return false;
+  }
+  Serial.println("GP: enumerating characteristics...");
+  return true;
+}
+
+// Report MapにGenericDesktop Joystick(0x04)/GamePad(0x05) application usageがあるか
+static bool gpMapHasGamepad(void)
+{
+  for (uint16_t i = 0; i + 3 < gp_map_len; i++)
+  {
+    if (gp_map[i] == 0x05 && gp_map[i + 1] == 0x01)   // USAGE_PAGE = GenericDesktop
+    {
+      for (uint16_t j = i + 2; j < i + 12 && j + 1 < gp_map_len; j++)
+      {
+        if (gp_map[j] == 0xA1) break;                 // collection内usage以外は見ない
+        if (gp_map[j] == 0x09 && (gp_map[j + 1] == 0x04 || gp_map[j + 1] == 0x05)) return true;
+        if (gp_map[j] == 0x0A && (gp_map[j + 1] == 0x04 || gp_map[j + 1] == 0x05)) return true;  // usage16
+      }
+    }
+  }
+  return false;
+}
+
+static void gpMapDump(void)
+{
+  Serial.printf("GP: Report Map %u bytes:\n", gp_map_len);
+  for (uint16_t off = 0; off < gp_map_len; off += 16)
+  {
+    Serial.printf("  %03u: ", off);
+    for (uint16_t k = 0; k < 16 && off + k < gp_map_len; k++)
+      Serial.printf("%02X ", gp_map[off + k]);
+    Serial.println();
+  }
+}
+
+static void gpFinish(void)
+{
+  gp_state = GP_DISC_IDLE;
+  gp_finish_pending = true;   // loop側で分類・setupを完結させる
+}
+
+// DESC stage: gp_chars[gp_stage_idx]のdescriptor範囲を順に探索
+static void gpDescStep(void);
+static void gpRefStep(void);
+static void gpEnableStep(void);
+
+static void gpDescStep(void)
+{
+  while (gp_stage_idx < gp_char_cnt)
+  {
+    uint16_t from = gp_chars[gp_stage_idx].value + 1;
+    uint16_t to = gp_svc_end;
+    // 次のchar declaration（全char基準）の直前までがこのcharのdesc範囲
+    for (uint8_t k = 0; k < gp_decl_cnt; k++)
+    {
+      if (gp_decls[k] > gp_chars[gp_stage_idx].value && gp_decls[k] - 1 < to)
+        to = gp_decls[k] - 1;
+    }
+    if (from <= to)
+    {
+      ble_gattc_handle_range_t hr;
+      hr.start_handle = from;
+      hr.end_handle = to;
+      sd_ble_gattc_descriptors_discover(gp_conn, &hr);
+      return;
+    }
+    gp_stage_idx++;
+  }
+  gp_state = GP_DISC_REFREAD;
+  gp_stage_idx = 0;
+  gpRefStep();
+}
+
+static void gpRefStep(void)
+{
+  while (gp_stage_idx < gp_char_cnt)
+  {
+    if (gp_chars[gp_stage_idx].ref)
+    {
+      sd_ble_gattc_read(gp_conn, gp_chars[gp_stage_idx].ref, 0);
+      return;
+    }
+    gp_stage_idx++;
+  }
+  if (gp_map_handle)
+  {
+    gp_state = GP_DISC_MAP;
+    gp_map_off = 0;
+    sd_ble_gattc_read(gp_conn, gp_map_handle, 0);
+  }
+  else
+  {
+    Serial.println("GP: no report map");
+    gp_state = GP_DISC_ENABLE;
+    gp_stage_idx = 0;
+    gpEnableStep();
+  }
+}
+
+static void gpEnableStep(void)
+{
+  while (gp_stage_idx < gp_char_cnt)
+  {
+    if (gp_chars[gp_stage_idx].report_type == 1 && gp_chars[gp_stage_idx].cccd)
+    {
+      static uint8_t on[2] = { 0x01, 0x00 };
+      ble_gattc_write_params_t wp;
+      memset(&wp, 0, sizeof(wp));
+      wp.write_op = BLE_GATT_OP_WRITE_REQ;
+      wp.handle = gp_chars[gp_stage_idx].cccd;
+      wp.offset = 0;
+      wp.len = 2;
+      wp.p_value = on;
+      uint32_t err = sd_ble_gattc_write(gp_conn, &wp);
+      Serial.printf("GP: enable notify val_h=%u cccd=%u id=%u err=%lu\n",
+                    gp_chars[gp_stage_idx].value, gp_chars[gp_stage_idx].cccd,
+                    gp_chars[gp_stage_idx].report_id, (unsigned long)err);
+      if (err) gp_stage_idx++;   // 失敗時は次へ進める
+      return;
+    }
+    gp_stage_idx++;
+  }
+  Serial.println("GP: discovery done");
+  gpFinish();
+}
+
+// gp_conn宛のGATTCイベントを処理。処理したらtrue。
+static bool gpOnEvent(ble_evt_t* evt)
+{
+  if (gp_state == GP_DISC_IDLE) return false;
+  uint16_t h = evt->evt.gattc_evt.conn_handle;
+  if (h != gp_conn) return false;
+  uint16_t gerr = evt->evt.gattc_evt.gatt_status;
+
+  switch (evt->header.evt_id)
+  {
+    case BLE_GATTC_EVT_PRIM_SRVC_DISC_RSP:
+      if (gp_state != GP_DISC_SVC) return true;
+      {
+        ble_gattc_evt_prim_srvc_disc_rsp_t* rsp = &evt->evt.gattc_evt.params.prim_srvc_disc_rsp;
+        if (gerr == 0 && rsp->count > 0)
+        {
+          gp_svc_start = rsp->services[0].handle_range.start_handle;
+          gp_svc_end   = rsp->services[0].handle_range.end_handle;
+          Serial.printf("GP: HID svc %u-%u\n", gp_svc_start, gp_svc_end);
+          ble_gattc_handle_range_t hr;
+          hr.start_handle = gp_svc_start;
+          hr.end_handle = gp_svc_end;
+          gp_state = GP_DISC_CHAR;
+          sd_ble_gattc_characteristics_discover(gp_conn, &hr);
+        }
+        else
+        {
+          Serial.println("GP: no HID service");
+          gpFinish();
+        }
+      }
+      return true;
+
+    case BLE_GATTC_EVT_CHAR_DISC_RSP:
+      if (gp_state != GP_DISC_CHAR) return true;
+      {
+        ble_gattc_evt_char_disc_rsp_t* rsp = &evt->evt.gattc_evt.params.char_disc_rsp;
+        uint16_t last_decl = 0;
+        for (uint16_t i = 0; i < rsp->count; i++)
+        {
+          ble_gattc_char_t* c = &rsp->chars[i];
+          last_decl = c->handle_decl;
+          // 全characteristic UUIDをダンプ（HID charが露出しない機器の解析用）
+          char uuidbuf[8] = "128bit";
+          if (c->uuid.type == BLE_UUID_TYPE_BLE)
+            snprintf(uuidbuf, sizeof(uuidbuf), "%04X", c->uuid.uuid);
+          Serial.printf("  char h=%u val=%u uuid=%s props=%c%c%c%c%c\n",
+                        c->handle_decl, c->handle_value, uuidbuf,
+                        c->char_props.read ? 'r' : '-',
+                        c->char_props.write ? 'w' : '-',
+                        c->char_props.write_wo_resp ? 'W' : '-',
+                        c->char_props.notify ? 'n' : '-',
+                        c->char_props.indicate ? 'i' : '-');
+          if (gp_decl_cnt < GP_MAX_DECLS) gp_decls[gp_decl_cnt++] = c->handle_decl;
+          // notify/indicate可能なcharはスニッファ候補として記録（UUID種別問わず）
+          if ((c->char_props.notify || c->char_props.indicate) &&
+              sniff_cnt < SNIFF_MAX)
+          {
+            sniff_list[sniff_cnt].decl = c->handle_decl;
+            sniff_list[sniff_cnt].value = c->handle_value;
+            sniff_cnt++;
+          }
+          if (c->uuid.type != BLE_UUID_TYPE_BLE) continue;
+          if (c->uuid.uuid == 0x2A4D && gp_char_cnt < GP_MAX_REPORT_CHARS)
+          {
+            gp_chars[gp_char_cnt].decl = c->handle_decl;
+            gp_chars[gp_char_cnt].value = c->handle_value;
+            gp_chars[gp_char_cnt].cccd = 0;
+            gp_chars[gp_char_cnt].ref = 0;
+            gp_chars[gp_char_cnt].report_id = 0;
+            gp_chars[gp_char_cnt].report_type = 0;
+            gp_char_cnt++;
+          }
+          else if (c->uuid.uuid == 0x2A4B)
+          {
+            gp_map_handle = c->handle_value;
+          }
+        }
+        if (rsp->count > 0 && last_decl + 1 <= gp_svc_end && gerr == 0)
+        {
+          ble_gattc_handle_range_t hr;
+          hr.start_handle = last_decl + 1;
+          hr.end_handle = gp_svc_end;
+          sd_ble_gattc_characteristics_discover(gp_conn, &hr);
+        }
+        else
+        {
+          Serial.printf("GP: %u report chars, map=%u (last_gerr=0x%04X)\n",
+                        gp_char_cnt, gp_map_handle, gerr);
+          // 標準HID reportが無いがnotify可能charがあればスニッファモード：
+          // それらをreport char扱いでCCCD探索→有効化まで流す
+          if (gp_char_cnt == 0 && sniff_cnt > 0)
+          {
+            Serial.printf("GP: no HID reports, sniffing %u vendor chars\n",
+                          sniff_cnt);
+            for (uint8_t i = 0; i < sniff_cnt && i < GP_MAX_REPORT_CHARS; i++)
+            {
+              gp_chars[i].decl = sniff_list[i].decl;
+              gp_chars[i].value = sniff_list[i].value;
+              gp_chars[i].cccd = 0;
+              gp_chars[i].ref = 0;
+              gp_chars[i].report_id = 0;
+              gp_chars[i].report_type = 1;   // INPUT扱いでnotify有効化対象にする
+            }
+            gp_char_cnt = sniff_cnt;
+            sniff_conn = gp_conn;
+          }
+          gp_state = GP_DISC_DESC;
+          gp_stage_idx = 0;
+          gpDescStep();
+        }
+      }
+      return true;
+
+    case BLE_GATTC_EVT_DESC_DISC_RSP:
+      if (gp_state != GP_DISC_DESC) return true;
+      {
+        ble_gattc_evt_desc_disc_rsp_t* rsp = &evt->evt.gattc_evt.params.desc_disc_rsp;
+        for (uint16_t i = 0; i < rsp->count; i++)
+        {
+          if (rsp->descs[i].uuid.type != BLE_UUID_TYPE_BLE) continue;
+          if (rsp->descs[i].uuid.uuid == 0x2902)
+            gp_chars[gp_stage_idx].cccd = rsp->descs[i].handle;
+          else if (rsp->descs[i].uuid.uuid == 0x2908)
+            gp_chars[gp_stage_idx].ref = rsp->descs[i].handle;
+        }
+        gp_stage_idx++;
+        gpDescStep();
+      }
+      return true;
+
+    case BLE_GATTC_EVT_READ_RSP:
+      {
+        ble_gattc_evt_read_rsp_t* rsp = &evt->evt.gattc_evt.params.read_rsp;
+        if (gp_state == GP_DISC_REFREAD)
+        {
+          if (rsp->len >= 2)
+          {
+            gp_chars[gp_stage_idx].report_id = rsp->data[0];
+            gp_chars[gp_stage_idx].report_type = rsp->data[1];
+            Serial.printf("GP: report val_h=%u id=%u type=%u\n",
+                          gp_chars[gp_stage_idx].value,
+                          rsp->data[0], rsp->data[1]);
+          }
+          gp_stage_idx++;
+          gpRefStep();
+          return true;
+        }
+        if (gp_state == GP_DISC_MAP)
+        {
+          uint16_t room = GP_MAP_BUF_SIZE - gp_map_len;
+          uint16_t n = rsp->len < room ? rsp->len : room;
+          memcpy(gp_map + gp_map_len, rsp->data, n);
+          gp_map_len += n;
+          // 20バイト読めたら続きがある可能性（MTU-3=20）
+          if (rsp->len >= 20 && gp_map_len < GP_MAP_BUF_SIZE)
+          {
+            gp_map_off += rsp->len;
+            sd_ble_gattc_read(gp_conn, gp_map_handle, gp_map_off);
+          }
+          else
+          {
+            gpMapDump();
+            gp_state = GP_DISC_ENABLE;
+            gp_stage_idx = 0;
+            gpEnableStep();
+          }
+          return true;
+        }
+      }
+      return true;
+
+    case BLE_GATTC_EVT_WRITE_RSP:
+      if (gp_state == GP_DISC_ENABLE)
+      {
+        gp_stage_idx++;
+        gpEnableStep();
+      }
+      return true;
+
+    case BLE_GATTC_EVT_TIMEOUT:
+      gpAbort("gattc timeout");
+      return true;
+
+    default:
+      return false;
+  }
+}
+
 // SoftDeviceイベント（MT750S raw処理。handle一致でのみ動作）
 void ble_event_callback(ble_evt_t* evt)
 {
   uint16_t evt_id = evt->header.evt_id;
 
+  // 汎用HOGPディスカバリ中のgp_conn宛GATTCイベントを先に処理
+  if (gp_state != GP_DISC_IDLE && gpOnEvent(evt)) return;
+
   switch (evt_id)
   {
+    case BLE_GAP_EVT_SEC_REQUEST:
+    {
+      // ペリフェラル側からのセキュリティ要求。応答しないとペアリングが進まない
+      uint16_t h = evt->evt.gap_evt.conn_handle;
+      Serial.printf("EVT: SEC_REQUEST conn=%u\n", h);
+      BLEConnection* c = Bluefruit.Connection(h);
+      if (c && c->getRole() == BLE_GAP_ROLE_CENTRAL && !c->secured())
+      {
+        InputDev* dev = dev_by_handle(h);
+        if (requestPairingRaw(h, dev ? dev->kind : KIND_UNKNOWN))
+          pairing_active_handle = h;
+      }
+      break;
+    }
+
+    case BLE_GAP_EVT_PHY_UPDATE:
+    {
+      ble_gap_evt_phy_update_t* p = &evt->evt.gap_evt.params.phy_update;
+      Serial.printf("EVT: PHY_UPDATE conn=%u tx=%u rx=%u (1=1M 2=2M 4=Coded)\n",
+                    evt->evt.gap_evt.conn_handle, p->tx_phy, p->rx_phy);
+      break;
+    }
+
     case BLE_GAP_EVT_SEC_PARAMS_REQUEST:
       // fresh pairing開始をマーク（Central接続のみ）
       {
         uint16_t h = evt->evt.gap_evt.conn_handle;
+        ble_gap_sec_params_t* pp =
+            &evt->evt.gap_evt.params.sec_params_request.peer_params;
         Serial.printf("EVT: SEC_PARAMS_REQUEST conn=%u\n", h);
+        Serial.printf("  peer: bond=%d mitm=%d lesc=%d keypress=%d io=%d "
+                      "min_key=%u max_key=%u kdist_own=%02X kdist_peer=%02X\n",
+                      pp->bond, pp->mitm, pp->lesc, pp->keypress, pp->io_caps,
+                      pp->min_key_size, pp->max_key_size,
+                      (unsigned)*(uint8_t*)&pp->kdist_own,
+                      (unsigned)*(uint8_t*)&pp->kdist_peer);
         InputDev* dev = dev_by_handle(h);
         BLEConnection* c = Bluefruit.Connection(h);
         if (c && c->getRole() == BLE_GAP_ROLE_CENTRAL && dev) {
@@ -1623,9 +2478,13 @@ void ble_event_callback(ble_evt_t* evt)
     case BLE_GAP_EVT_AUTH_STATUS:
     {
       ble_gap_evt_auth_status_t* s = &evt->evt.gap_evt.params.auth_status;
-      Serial.printf("EVT: AUTH_STATUS conn=%u status=0x%02X err_src=%u bonded=%d lesc=%d\n",
+      Serial.printf("EVT: AUTH_STATUS conn=%u status=0x%02X err_src=%u bonded=%d lesc=%d "
+                    "sm1=%d sm2=%d kdist_own=%02X kdist_peer=%02X\n",
                     evt->evt.gap_evt.conn_handle,
-                    s->auth_status, s->error_src, s->bonded, s->lesc);
+                    s->auth_status, s->error_src, s->bonded, s->lesc,
+                    s->sm1_levels.lv1, s->sm2_levels.lv1,
+                    (unsigned)*(uint8_t*)&s->kdist_own,
+                    (unsigned)*(uint8_t*)&s->kdist_peer);
       break;
     }
 
@@ -1648,6 +2507,15 @@ void ble_event_callback(ble_evt_t* evt)
     {
       uint16_t h = evt->evt.gattc_evt.conn_handle;
       ble_gattc_evt_read_rsp_t* rsp = &evt->evt.gattc_evt.params.read_rsp;
+      if (h == sniff_conn && sniff_conn != BLE_CONN_HANDLE_INVALID)
+      {
+        Serial.printf("VX READ h=%u off=%u len=%u data=",
+                      rsp->handle, rsp->offset, rsp->len);
+        for (uint16_t i = 0; i < rsp->len && i < 24; i++)
+          Serial.printf("%02X ", rsp->data[i]);
+        Serial.println();
+        break;
+      }
       if (h == kb_conn_handle && kb_conn_handle != BLE_CONN_HANDLE_INVALID)
       {
         Serial.printf("KB READ_RSP handle=%u offset=%u len=%u data=",
@@ -1779,6 +2647,40 @@ void ble_event_callback(ble_evt_t* evt)
         Serial.printf("GATT HVX non-KB conn=%u handle=%u len=%u (kb=%u)\n",
                       h, hvx->handle, hvx->len, kb_conn_handle);
         hvx_log_count++;  // UNKNOWN-kind機器の通知洪水でprintfが無限発火するのを防ぐ
+      }
+      // ベンダースニッファ：非HID機器のnotifyデータを全量ダンプ
+      if (h == sniff_conn && sniff_conn != BLE_CONN_HANDLE_INVALID)
+      {
+        if (sniff_log < 500) {
+          Serial.printf("VX h=%u len=%u data=", hvx->handle, hvx->len);
+          for (uint16_t i = 0; i < hvx->len && i < 24; i++)
+            Serial.printf("%02X ", hvx->data[i]);
+          Serial.println();
+          sniff_log++;
+        }
+        InputDev* dv = dev_by_handle(h);
+        if (dv) { dv->rx_count++; last_hid_rx_ms = millis(); }
+        break;
+      }
+      // Gamepad（汎用HOGP経路で接続したもの）：report_id対応でhexダンプ
+      {
+        InputDev* gp = dev_by_handle(h);
+        if (gp && gp->kind == KIND_GP)
+        {
+          uint8_t rid = 0;
+          for (uint8_t i = 0; i < gp_char_cnt; i++) {
+            if (gp_chars[i].value == hvx->handle) { rid = gp_chars[i].report_id; break; }
+          }
+          if (gp_hvx_log < 60) {
+            Serial.printf("GP RX h=%u id=%u len=%u data=", hvx->handle, rid, hvx->len);
+            for (uint16_t i = 0; i < hvx->len && i < 24; i++) Serial.printf("%02X ", hvx->data[i]);
+            Serial.println();
+            gp_hvx_log++;
+          }
+          gp->rx_count++;
+          last_hid_rx_ms = millis();
+          break;
+        }
       }
       // MT750S接続のhandle=29のみ処理（POPはlibrary経由）
       InputDev* dev = dev_by_handle(h);
@@ -2217,6 +3119,7 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
 {
   Serial.printf("Input: Disconnected handle=%u, reason=0x%02X\n", conn_handle, reason);
   if (conn_handle == kb_conn_handle) kbDisconnectReset();
+  if (conn_handle == sniff_conn) sniff_conn = BLE_CONN_HANDLE_INVALID;
   if (pending_pair_handle == conn_handle) pending_pair_handle = BLE_CONN_HANDLE_INVALID;
   if (pairing_active_handle == conn_handle) pairing_active_handle = BLE_CONN_HANDLE_INVALID;
   if (mt_quirk_watch_handle == conn_handle) mt_quirk_watch_handle = BLE_CONN_HANDLE_INVALID;
@@ -2248,12 +3151,20 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
       }
     }
     if (dev->kind == KIND_KB) kbDisconnectReset();
+    // 汎用ディスカバリ中に切れた場合は中断
+    if (gp_conn == conn_handle) {
+      gp_state = GP_DISC_IDLE;
+      gp_conn = BLE_CONN_HANDLE_INVALID;
+      gp_finish_pending = false;
+    }
     dev->conn_handle = BLE_CONN_HANDLE_INVALID;
     dev->fresh_pairing = false;
     dev->need_reconnect_after_cccd = false;
+    pair_retry_stage = 0;
     // kindもクリアする（ stale kindが残ると新デバイスがスロットを取れない）。
     // 再解決は名前・アドレス学習・probeで行う
     dev->kind = KIND_UNKNOWN;
+    dev->name[0] = 0;
     dev->enabled = true;   // スロットが空いたら次のデバイスはONで始める
   }
   // 空きが出たらスキャン再開（restartOnDisconnectだけでは戻らない場合があるため明示）
@@ -2380,6 +3291,15 @@ void loop()
           pcSelect((uint8_t)pc_focus);
         }
       }
+      else if (ui_pairing)
+      {
+        // ペアリング中：候補リストのフォーカス移動
+        if (pcand_cnt > 0)
+        {
+          pcand_focus = (pcand_focus + dir + pcand_cnt) % pcand_cnt;
+          ui_pairing_since = millis();   // 操作中はタイムアウトを延長
+        }
+      }
       else
       {
         uint8_t n = ui_active_count();
@@ -2407,6 +3327,12 @@ void loop()
         {
           if (pc_focus >= 0 && pc_focus < (int8_t)pc_count) pcSelect((uint8_t)pc_focus);
         }
+        else if (ui_pairing)
+        {
+          // ペアリング中：候補に対してペアリング/解除
+          if (pcand_focus >= 0 && pcand_focus < (int8_t)pcand_cnt)
+            pcandAction((uint8_t)pcand_focus);
+        }
         else
         {
           int s = uiFocusSlot();
@@ -2424,6 +3350,13 @@ void loop()
   // ペアリングモードのタイムアウト
   if (ui_pairing && (int32_t)(millis() - ui_pairing_since) >= UI_PAIRING_TIMEOUT_MS)
     uiSetPairing(false);
+  // 候補選択後に広告が来ない場合のタイムアウト（60秒）
+  if (pcand_connecting >= 0 &&
+      (int32_t)(millis() - pcand_conn_since) >= 60000)
+  {
+    Serial.println("Pairing: target adv timeout");
+    pcand_connecting = -1;
+  }
   if (ui_pc_pairing && (int32_t)(millis() - ui_pc_pairing_since) >= UI_PAIRING_TIMEOUT_MS)
     uiSetPcPairing(false);
   // PC bond保存（遅延）後のリスト再スキャン＋接続中PCを選択状態に
@@ -2452,18 +3385,102 @@ void loop()
   {
     uint16_t h = pending_classify_handle;
     pending_classify_handle = BLE_CONN_HANDLE_INVALID;
+    bool allow_unsec = pending_classify_unsec;
+    pending_classify_unsec = false;
     BLEConnection* c = Bluefruit.Connection(h);
-    if (c && c->connected() && c->secured())
+    // GPディスカバリが進行中ならprobeとのGATT競合を避けて1.5s後にやり直す
+    if (gp_state != GP_DISC_IDLE)
     {
-      Serial.println("Deferred classify: probing...");
-      InputKind kind = probe_kind(h);
-      InputDev* dev = dev_by_handle(h);
-      if (dev) dev->kind = kind;
-      setup_link_by_kind(h, kind, is_fresh_pairing(h), true);
+      if (gp_conn == h)
+      {
+        Serial.println("Deferred classify: gp discovery already running, skipped");
+      }
+      else
+      {
+        pending_classify_handle = h;
+        pending_classify_deadline = millis() + 1500;
+        pending_classify_unsec = allow_unsec;
+        Serial.println("Deferred classify: gp busy, retry in 1.5s");
+      }
+    }
+    else if (c && c->connected() && (c->secured() || allow_unsec))
+    {
+      // 未知HIDは汎用HOGPディスカバリで分類（非同期）。失敗時のみprobe fallback
+      // 未暗号化の場合はGATTが通る機器のみ動く（通らなければtimeout→切断）
+      if (!gpDiscoverStart(h))
+      {
+        Serial.println("Deferred classify: probing...");
+        InputKind kind = probe_kind(h);
+        InputDev* dev = dev_by_handle(h);
+        if (dev) dev->kind = kind;
+        if (c->secured())
+          setup_link_by_kind(h, kind, is_fresh_pairing(h), true);
+      }
     }
     else
     {
       Serial.println("Deferred classify: gone/unsecured, skipped");
+    }
+  }
+
+  // 汎用HOGPディスカバリ完結：gamepad判定→KIND_GP、それ以外はprobe fallback
+  if (gp_finish_pending)
+  {
+    gp_finish_pending = false;
+    uint16_t h = gp_conn;
+    gp_conn = BLE_CONN_HANDLE_INVALID;
+    InputDev* dev = dev_by_handle(h);
+    bool is_gp = gpMapHasGamepad();
+    Serial.printf("GP: classify -> %s\n", is_gp ? "GAMEPAD" : "non-gamepad");
+    if (is_gp && dev)
+    {
+      dev->kind = KIND_GP;
+      dev->enabled = true;
+      // 未暗号化でgamepad化成功 → 次回からペアリング要求自体を省略
+      BLEConnection* c0 = Bluefruit.Connection(h);
+      if (c0 && !c0->secured()) nopair_add(dev->name);
+    }
+    else
+    {
+      BLEConnection* c = Bluefruit.Connection(h);
+      if (c && c->connected() && c->secured())
+      {
+        InputKind kind = probe_kind(h);
+        if (dev) dev->kind = kind;
+        setup_link_by_kind(h, kind, is_fresh_pairing(h), true);
+      }
+      else if (c && c->connected())
+      {
+        // 未暗号化かつ非gamepad → 役に立たないので切断。
+        // 候補リトライも解除して接続ループを止める
+        Serial.println("GP: non-gamepad on unsecured link, disconnecting");
+        pcand_connecting = -1;
+        Bluefruit.disconnect(h);
+      }
+    }
+  }
+  // ディスカバリタイムアウト → probe fallback
+  if (gp_state != GP_DISC_IDLE && (int32_t)(millis() - gp_deadline) >= 0)
+  {
+    Serial.println("GP: discovery timeout, probe fallback");
+    uint16_t h = gp_conn;
+    gp_state = GP_DISC_IDLE;
+    gp_conn = BLE_CONN_HANDLE_INVALID;
+    BLEConnection* c = Bluefruit.Connection(h);
+    InputDev* dev = dev_by_handle(h);
+    if (c && c->connected() && c->secured())
+    {
+      InputKind kind = probe_kind(h);
+      if (dev) dev->kind = kind;
+      setup_link_by_kind(h, kind, is_fresh_pairing(h), true);
+    }
+    else if (c && c->connected())
+    {
+      // 未暗号化でGATTも通らない → 使い道が無いので切断。
+      // 候補リトライも解除して接続ループを止める
+      Serial.println("GP: unsecured + GATT failed, disconnecting");
+      pcand_connecting = -1;
+      Bluefruit.disconnect(h);
     }
   }
 
@@ -2561,9 +3578,19 @@ void loop()
         InputDev* dh = dev_by_handle(h);
         if (!requestPairingRaw(h, dh ? dh->kind : KIND_UNKNOWN))
         {
-          Serial.println("Delayed pairing: failed, retry in 2s");
-          pending_pair_handle = h;
-          pending_pair_deadline = millis() + 2000;
+          // 要求発行自体の失敗(NOT_SUPPORTED等)は再試行しても改善しない
+          // ことが多いので回数上限を設ける
+          if (--pending_pair_retries > 0)
+          {
+            Serial.printf("Delayed pairing: failed, retry in 2s (%u left)\n",
+                          pending_pair_retries);
+            pending_pair_handle = h;
+            pending_pair_deadline = millis() + 2000;
+          }
+          else
+          {
+            Serial.println("Delayed pairing: giving up (request not accepted)");
+          }
         }
         else
         {
@@ -2593,6 +3620,84 @@ void loop()
       NRF_POWER->GPREGRET = 0x57;  // DFU_MAGIC_UF2_RESET
       NVIC_SystemReset();
       while (1) { }
+    }
+    else if (c == 'w' || c == 'W' || c == 'v' || c == 'V')
+    {
+      // GATT書き込みプローブ: "w <handle> <hex>" = WRITE_REQ, "v" = WRITE_CMD
+      // 例: "w 13 01" → handle13に0x01を書き込む（スニッファ接続宛て）
+      char line[64]; int n = 0;
+      uint32_t t0 = millis();
+      while (millis() - t0 < 3000 && n < 63) {
+        if (Serial.available()) {
+          char d = (char)Serial.read();
+          if (d == '\n' || d == '\r') break;
+          line[n++] = d;
+        }
+        delay(1);
+      }
+      line[n] = 0;
+      unsigned handle = 0; char hexbuf[48] = {0};
+      if (sscanf(line, " %u %47s", &handle, hexbuf) == 2 && handle > 0 && handle <= 0xFFFF)
+      {
+        uint8_t data[24]; int dlen = 0;
+        for (char* p = hexbuf; *p && dlen < 24; )
+        {
+          unsigned v = 0;
+          if (sscanf(p, "%2x", &v) != 1) break;
+          data[dlen++] = (uint8_t)v;
+          p += 2;
+          while (*p == ' ' || *p == ':' || *p == '-') p++;
+        }
+        if (sniff_conn == BLE_CONN_HANDLE_INVALID)
+        {
+          Serial.println("WRITE: no sniff connection");
+        }
+        else
+        {
+          ble_gattc_write_params_t wp;
+          memset(&wp, 0, sizeof(wp));
+          wp.write_op = (c == 'w' || c == 'W') ? BLE_GATT_OP_WRITE_REQ
+                                             : BLE_GATT_OP_WRITE_CMD;
+          wp.handle = (uint16_t)handle;
+          wp.offset = 0;
+          wp.len = dlen;
+          wp.p_value = data;
+          uint32_t err = sd_ble_gattc_write(sniff_conn, &wp);
+          Serial.printf("WRITE %s h=%u len=%d err=%lu (0x%02lX)\n",
+                        (c == 'w' || c == 'W') ? "REQ" : "CMD",
+                        handle, dlen, err, err);
+        }
+      }
+      else
+      {
+        Serial.println("usage: w <handle_dec> <hexbytes>   (v = write-no-resp)");
+      }
+    }
+    else if (c == 'r' || c == 'R')
+    {
+      // GATT読み出しプローブ: "r <handle_dec>"（スニッファ接続宛て）
+      char line[32]; int n = 0;
+      uint32_t t0 = millis();
+      while (millis() - t0 < 3000 && n < 31) {
+        if (Serial.available()) {
+          char d = (char)Serial.read();
+          if (d == '\n' || d == '\r') break;
+          line[n++] = d;
+        }
+        delay(1);
+      }
+      line[n] = 0;
+      unsigned handle = 0;
+      if (sscanf(line, " %u", &handle) == 1 && handle > 0 && handle <= 0xFFFF &&
+          sniff_conn != BLE_CONN_HANDLE_INVALID)
+      {
+        uint32_t err = sd_ble_gattc_read(sniff_conn, (uint16_t)handle, 0);
+        Serial.printf("READ h=%u err=%lu\n", handle, err);
+      }
+      else
+      {
+        Serial.println("usage: r <handle_dec>  (needs active sniff conn)");
+      }
     }
     else if (c == 's' || c == 'S')
     {
@@ -2659,14 +3764,6 @@ void loop()
       // 'c'全消去が効かない場合の確実な消去用
       int n = bond_remove_by_name_cntr("ThinkBook");
       Serial.printf("ThinkBook bonds removed: %d. Verify with 'l'.\n", n);
-    }
-    else if (c == 'r' || c == 'R')
-    {
-      Serial.println("Serial 'r': restarting scanner...");
-      Bluefruit.Scanner.stop();
-      delay(100);
-      Bluefruit.Scanner.start(0);
-      Serial.println("Scanner restarted.");
     }
     else if (c == 't' || c == 'T')
     {
