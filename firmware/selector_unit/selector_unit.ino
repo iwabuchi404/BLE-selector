@@ -67,10 +67,6 @@ static uint16_t periph_conn_handle = BLE_CONN_HANDLE_INVALID;
 #define PIN_EPD_CS   D7   // E-ink CS
 #define PIN_EPD_MOSI D8   // E-ink MOSI（非標準位置）
 #define PIN_EPD_MISO 30   // MISO未接続→NFC1(P0.09)をダミー指定
-// 【暫定】v2基板でD0/D1/D2が電気的に短絡しており、どのボタンを押しても3本とも
-// LOWになる（2026-12-06 'i'コマンドで確認）。配線修正までは左右ボタンの処理を
-// 無効化し、すべてエンコーダ押し込み(D2)として扱う。修正後は0に戻すこと
-#define BTN_LINES_SHORTED 1
 #define PIN_BTN_L    D0   // 左ボタン: UIモード切替(短押し)/PCペアリング(長押し)
 #define PIN_BTN_R    D1   // 右ボタン: PCペアリングモード切替(短押し)
 #define PIN_ENC_SW   D2   // エンコーダ押しボタン
@@ -2462,6 +2458,25 @@ void loop()
                     digitalRead(PIN_ENC_B), digitalRead(PIN_EPD_BUSY),
                     (int)eink_enable);
     }
+    else if (c == 'q' || c == 'Q')
+    {
+      // ボタン線の短絡テスト（押下不要）：1本ずつLOW出力し、他の線が引きずられるか見る。
+      // 独立配線なら他の線はプルアップでHIGHのまま
+      const uint8_t pins[3] = { PIN_BTN_L, PIN_BTN_R, PIN_ENC_SW };
+      const char* names[3] = { "D0(L)", "D1(R)", "D2(SW)" };
+      for (uint8_t d = 0; d < 3; d++)
+      {
+        pinMode(pins[d], OUTPUT);
+        digitalWrite(pins[d], LOW);
+        delay(5);
+        Serial.printf("SHORT: drive %s LOW ->", names[d]);
+        for (uint8_t r = 0; r < 3; r++)
+          if (r != d) Serial.printf(" %s=%d", names[r], digitalRead(pins[r]));
+        Serial.println();
+        pinMode(pins[d], INPUT_PULLUP);
+        delay(5);
+      }
+    }
     else if (c == 'e' || c == 'E')
     {
       // EPD強制full更新＋所要時間計測（表示テスト用）
@@ -2685,7 +2700,6 @@ void loop()
     }
   }
 
-#if !BTN_LINES_SHORTED
   // 左ボタン(D0)：25msデバウンス。短押し(<2s)=デバイス⇔PCモード切替、
   // 長押し(2s)=PCペアリングモード切替
   {
@@ -2734,7 +2748,6 @@ void loop()
       }
     }
   }
-#endif  // !BTN_LINES_SHORTED
 
   // 共有accumulator → PC（single-slot chunk送信）。
   // 送信失敗時は減算せずリトライする（欠落ゼロ）。
