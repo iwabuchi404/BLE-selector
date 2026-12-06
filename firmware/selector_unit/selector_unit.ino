@@ -44,9 +44,7 @@ struct InputDev {
   uint8_t   kb_keys[6] = {0};          // このデバイスの押下キー
   uint16_t  cons = 0;                  // このデバイスの押下中consumer usage
   bool      hogp_fail_handled = false; // HOGP失敗時の切断処理済み
-  bool      paired_fresh = false;      // このリンクで新規ペアリングした（quirk判定用）
-  uint32_t  quirk_deadline = 0;        // 再接続quirkの監視期限（0=監視なし）
-  uint32_t  quirk_rx0 = 0;
+  bool      paired_fresh = false;      // このリンクで新規ペアリングした
 };
 
 static InputDev inputs[3];  // POP / MT750S / KB
@@ -380,7 +378,9 @@ static bool requestPairingRaw(uint16_t conn_handle, InputKind kind,
   // staticアドレスのCONNECT_INDを解決失敗で落とす（0x3E連発）ため
   // 未知機器もid=0で試す：IRK配布を受け付けない安価なクローンがあり、
   // peerのparams応答がINVALID_PARAMS(0x8A)で落ちる例がある(IINE)
-  params.kdist_own.id = (kind == KIND_KB || kind == KIND_UNKNOWN) ? 0 : 1;
+  // 全機器でIRKを配布しない（MT750Sでも配布時に再接続0x3E連発を確認 2026-12-06）。
+  // 本機はstaticアドレスなのでIRKは不要
+  params.kdist_own.id = 0;
   // kdistのsign/linkフィールドはこのSoftDeviceで非対応：
   // 設定するとsd_ble_gap_authenticate自体がNOT_SUPPORTED(err=6)を返す
   // no_peer_keys: peerに一切鍵を要求しない。peerがresponseで
@@ -2002,7 +2002,6 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
     dev->conn_handle = BLE_CONN_HANDLE_INVALID;
     dev->fresh_pairing = false;
     dev->paired_fresh = false;
-    dev->quirk_deadline = 0;
     dev->hogp_fail_handled = false;
     pair_retry_stage = 0;
     // kindもクリアする（ stale kindが残ると新デバイスがスロットを取れない）
@@ -2338,27 +2337,6 @@ void loop()
       BLEConnection* c = Bluefruit.Connection(dev->conn_handle);
       // 未暗号化で中継できた機器は次回からペアリング要求を省略する
       if (c && !c->secured()) nopair_add(dev->name);
-      // 再接続quirk：新規ペアリング直後のCCCD有効化が再接続まで効かない機器
-      // （Rapoo MT750S実績）。3秒間入力が無ければ一度だけ再接続する
-      if (strstr(dev->name, "RAPOO") != NULL)
-      {
-        dev->quirk_deadline = millis() + 3000;
-        dev->quirk_rx0 = dev->rx_count;
-        Serial.printf("Quirk[%u]: watching input for 3s (reconnect if silent)\n", i);
-      }
-    }
-    if (dev->quirk_deadline && (int32_t)(millis() - dev->quirk_deadline) >= 0)
-    {
-      dev->quirk_deadline = 0;
-      if (dev->rx_count == dev->quirk_rx0)
-      {
-        Serial.printf("Quirk[%u]: no input after pairing, reconnecting\n", i);
-        Bluefruit.disconnect(dev->conn_handle);
-      }
-      else
-      {
-        Serial.printf("Quirk[%u]: input flowing, keeping link\n", i);
-      }
     }
   }
 
