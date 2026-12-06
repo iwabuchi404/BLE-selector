@@ -504,29 +504,75 @@ static void nbad_clear(void)
   for (uint8_t i = 0; i < 4; i++) nbad[i].used = false;
 }
 
-// bondファイルからデバイス名を取得（PUBLIC/RANDOM_STATICのみ。ファイル名直参照）
-// レイアウト: [len|key][len|name][len|cccd]
-static bool bond_lookup_name(uint8_t addr_type, const uint8_t* addr, char* out, uint8_t outlen)
+// --- Central bondのRAMキャッシュ ---
+// 広告受信ごとのflash参照を避けるため、identityアドレスとIRKを保持する。
+// 自動接続を「bond済み機器のみ」に限定する判定（RPAはIRKで解決）に使う
+#define BOND_CACHE_MAX 12
+struct BondEnt {
+  ble_gap_addr_t id_addr;     // identityアドレス（bondファイル名と一致）
+  ble_gap_irk_t  irk;
+  bool           has_irk;     // IRKが全ゼロでない（RPA解決可能）
+  char           name[24];
+};
+static BondEnt  bond_cache[BOND_CACHE_MAX];
+static uint8_t  bond_cache_n = 0;
+static uint32_t bond_cache_reload_at = 0;   // 0=予約なし。bond保存は遅延するため時間差で再読込
+
+static void bondCacheLoad(void)
 {
-  if (addr_type != BLE_GAP_ADDR_TYPE_PUBLIC &&
-      addr_type != BLE_GAP_ADDR_TYPE_RANDOM_STATIC) return false;
-  char fname[64];
-  snprintf(fname, sizeof(fname), BOND_FNAME_CNTR,
-           addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+  bond_cache_n = 0;
+  Adafruit_LittleFS_Namespace::File dir(InternalFS);
+  if (!dir.open(BOND_DIR_CNTR, Adafruit_LittleFS_Namespace::FILE_O_READ)) return;
   Adafruit_LittleFS_Namespace::File file(InternalFS);
-  if (!file.open(fname, Adafruit_LittleFS_Namespace::FILE_O_READ)) return false;
-  int keylen = file.read();
-  if (keylen <= 0) { file.close(); return false; }
-  file.seek(keylen + file.position());
-  int nlen = file.read();
-  bool ok = false;
-  if (nlen > 0 && nlen <= (int)outlen) {
-    file.read((uint8_t*)out, nlen);
-    out[nlen - 1] = 0;  // nameはNUL込みで保存されている
-    ok = true;
+  while (bond_cache_n < BOND_CACHE_MAX &&
+         (file = dir.openNextFile(Adafruit_LittleFS_Namespace::FILE_O_READ)))
+  {
+    if (!file.isDirectory())
+    {
+      int keylen = file.read();
+      if (keylen == (int)sizeof(bond_keys_t))
+      {
+        bond_keys_t keys;
+        file.read((uint8_t*)&keys, keylen);
+        BondEnt* e = &bond_cache[bond_cache_n++];
+        memset(e, 0, sizeof(*e));
+        e->id_addr = keys.peer_id.id_addr_info;
+        e->irk = keys.peer_id.id_info;
+        for (uint8_t k = 0; k < sizeof(e->irk.irk); k++)
+          if (e->irk.irk[k]) { e->has_irk = true; break; }
+        int nlen = file.read();
+        if (nlen > 0)
+        {
+          int rd = nlen < (int)sizeof(e->name) ? nlen : (int)sizeof(e->name) - 1;
+          file.read((uint8_t*)e->name, rd);
+          e->name[sizeof(e->name) - 1] = 0;
+        }
+      }
+    }
+    file.close();
   }
-  file.close();
-  return ok;
+  dir.close();
+  Serial.printf("BondCache: %u central bond(s)\n", bond_cache_n);
+}
+
+// 広告元アドレスがbond済み機器か判定。戻り値：キャッシュindex（-1=未bond）
+//   PUBLIC / RANDOM_STATIC : identityアドレス一致
+//   RESOLVABLE (RPA)       : 保存IRKで解決
+static int bondCacheMatch(const ble_gap_addr_t* a)
+{
+  for (uint8_t i = 0; i < bond_cache_n; i++)
+  {
+    BondEnt* e = &bond_cache[i];
+    if (a->addr_type == BLE_GAP_ADDR_TYPE_RANDOM_PRIVATE_RESOLVABLE)
+    {
+      if (e->has_irk && Bluefruit.Security.resolveAddress(a, &e->irk)) return i;
+    }
+    else if (memcmp(a->addr, e->id_addr.addr, 6) == 0)
+    {
+      return i;
+    }
+  }
+  return -1;
 }
 
 // Central bondを名前で一括削除（'k'コマンド用）。
@@ -1008,6 +1054,7 @@ static void pcandAction(uint8_t i)
              c->addr[0], c->addr[1], c->addr[2],
              c->addr[3], c->addr[4], c->addr[5]);
     InternalFS.remove(fname);
+    bondCacheLoad();   // 解除したbondを自動接続対象から外す
     Serial.printf("UI: unpair %s (\"%s\")\n", fname, c->name);
     for (uint8_t k = 0; k < 3; k++)
       if (inputs[k].conn_handle != BLE_CONN_HANDLE_INVALID &&
@@ -1289,6 +1336,7 @@ void setup()
   pinMode(PIN_ENC_SW, INPUT_PULLUP);
   enc_prev_ab = (digitalRead(PIN_ENC_A) ? 2 : 0) | (digitalRead(PIN_ENC_B) ? 1 : 0);
   pcScanBonds();   // peripheral bond一覧を構築（PC選択モード用）
+  bondCacheLoad(); // central bondキャッシュ（自動接続の可否判定用）
   pinMode(LED_RED, OUTPUT);
   pinMode(LED_GREEN, OUTPUT);
   pinMode(LED_BLUE, OUTPUT);
@@ -1441,8 +1489,15 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
   {
     uint8_t* addr = report->peer_addr.addr;
     // フィールドをほぼ持たないconnectable広告はbond済み機器の再接続burstの
-    // 可能性がある（ThinkBookはこの形で再接続する）。学習テーブルでkind解決を試みる
+    // 可能性がある（ThinkBookはこの形で再接続する）。
+    // ただし周囲の無関係な機器（スマホ等）も同じ形の広告を出すため、
+    // bond済み（identity一致 or IRKでRPA解決）の場合のみ接続する
+    int bidx = -1;
     if (report->type.connectable != 0 && len <= 2)
+    {
+      bidx = bondCacheMatch(&report->peer_addr);
+    }
+    if (report->type.connectable != 0 && len <= 2 && bidx >= 0)
     {
       // 真のdirected広告なら宛先を確認：他者宛てへの接続は0x3E即死するため接続しない
       if (report->type.directed)
@@ -1461,19 +1516,21 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
         Bluefruit.Scanner.resume();
         return;
       }
-      // 連続失敗中は未知アドレスのminimal-ADV接続を抑制
-      // （RPAでアドレスが回る機器がpen_matchを回避するためグローバル管理）
-      if (minadv_blocked(addr)) {
+      // 接続要求中は重ねない（SoftDeviceのinitiatorは1本）
+      if (connect_req_pending) {
         Bluefruit.Scanner.resume();
         return;
       }
+      // bond済み確定なのでminadv抑制(minadv_blocked)は適用しない
       InputKind k = seen_lookup(addr);
-      Serial.printf("ADV minimal %02X:%02X:%02X:%02X:%02X:%02X kind=%d dir=%d -> Connecting\n",
-                    addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], (int)k,
-                    (int)report->type.directed);
+      if (k == KIND_UNKNOWN) k = classify_name(bond_cache[bidx].name);
+      Serial.printf("ADV minimal %02X:%02X:%02X:%02X:%02X:%02X bond=\"%s\" kind=%d dir=%d -> Connecting\n",
+                    addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+                    bond_cache[bidx].name, (int)k, (int)report->type.directed);
       pending_kind = k;
       pending_minimal_adv = true;
-      pending_name[0] = 0;
+      strncpy(pending_name, bond_cache[bidx].name, sizeof(pending_name) - 1);
+      pending_name[sizeof(pending_name) - 1] = 0;
       memcpy(pending_target_addr, addr, 6);
       pending_target_valid = true;
       connect_req_pending = true;
@@ -1513,10 +1570,12 @@ void scan_callback(ble_gap_evt_adv_report_t* report)
     if (kind == KIND_UNKNOWN && report->type.connectable != 0 &&
         !nbad_match(addr))
     {
-      char bname[32];
-      if (bond_lookup_name(report->peer_addr.addr_type, addr,
-                           bname, sizeof(bname)))
+      // bondキャッシュで照合（RPAもIRKで解決できる）
+      char bname[32] = "";
+      int bi = bondCacheMatch(&report->peer_addr);
+      if (bi >= 0)
       {
+        strncpy(bname, bond_cache[bi].name, sizeof(bname) - 1);
         kind = classify_name(bname);
       }
       if (kind != KIND_UNKNOWN)
@@ -1901,6 +1960,7 @@ void pair_complete_callback(uint16_t conn_handle, uint8_t auth_status)
     // kind解決もloop側で行う
     pending_setup_handle = conn_handle;
     pending_setup_deadline = millis() + 300;
+    bond_cache_reload_at = millis() + 1500;   // bondファイルは遅延保存されるため時間差で再読込
     Serial.println("Pair OK: HOGP setup deferred to loop");
   }
   else
@@ -3389,6 +3449,12 @@ void loop()
   }
   // モード表示LED
   uiLedUpdate();
+  // central bondキャッシュの遅延再読込（新規ペアリング後）
+  if (bond_cache_reload_at && (int32_t)(millis() - bond_cache_reload_at) >= 0)
+  {
+    bond_cache_reload_at = 0;
+    bondCacheLoad();
+  }
 
   // 遅延HOGP setup実行（pair_completeの委譲分）
   if (pending_setup_handle != BLE_CONN_HANDLE_INVALID &&
@@ -3900,6 +3966,7 @@ void loop()
     {
       Serial.println("Serial 'c': clearing Central (input) bonds...");
       Bluefruit.Central.clearBonds();
+      bondCacheLoad();
       Serial.println("Central bonds cleared.");
     }
     else if (c == 'l' || c == 'L')
@@ -3913,6 +3980,7 @@ void loop()
       // ThinkBook bond一括削除（identityは毎回変わるため名前マッチ）。
       // 'c'全消去が効かない場合の確実な消去用
       int n = bond_remove_by_name_cntr("ThinkBook");
+      bondCacheLoad();
       Serial.printf("ThinkBook bonds removed: %d. Verify with 'l'.\n", n);
     }
     else if (c == 'r' || c == 'R')
