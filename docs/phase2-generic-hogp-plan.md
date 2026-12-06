@@ -50,3 +50,13 @@
   bond済み（RPAは`Bluefruit.Security.resolveAddress`で解決）に限定。書込み後45秒、無関係機器への接続ゼロを確認。
   bond済み機器（ThinkBook/MT750S）の再接続確認はStep 2の実機テストでまとめて行う。
   書込み用に`tools/flash.py`（hex→uf2変換、'b'送信、UF2ドライブへコピー）を追加
+- 2026-12-06 Step 2 実装：`hid_report.{h,cpp}`（Report Mapパーサ＋デコーダ、ホストテスト7件合格
+  `tools/tests/test_hid_report.cpp`）、`hogp.{h,cpp}`（リンク毎の非同期HOGPステートマシン）を追加し、
+  POPライブラリ/MT750S handle29/ThinkBook固定ハンドル/GP経路を削除（約1500行減）。
+  **実機：ThinkBook KB Pro が汎用経路で動作**（HID svc 21-60、map 179B、KB+CONS、READY→入力中継OK）
+- 2026-12-06 発見：v2基板でD0/D1/D2が短絡（どのボタンでも3本同時LOW）。エンコーダ押下で
+  UIモード切替＋PCペアリング切替（=PC切断）が同時発火していた。暫定で`BTN_LINES_SHORTED=1`で左右ボタン無効化。
+  **ハード修正後に0へ戻すこと**
+- 2026-12-06 修正：候補リストから名前もHIDも無い機器を除外。HIDサービスの無い機器のbondは自動削除
+  （誤って選んだ無名機器が再接続ループしたため）
+- 未確認：MT750S（テスト中に広告を受信せず。ペアリングモードで再試行予定）
