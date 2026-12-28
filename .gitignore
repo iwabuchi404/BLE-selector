@@ -12,3 +12,7 @@ node_modules/
 .project-mixer/screenshots/
 tools/logs/
 tools/cmd_pending
+
+# Misc local junk
+logs/
+nul
