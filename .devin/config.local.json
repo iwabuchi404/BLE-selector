@@ -38,7 +38,17 @@
       "Exec(\"C:/tools/arduino-cli/arduino-cli.exe\" compile)",
       "Exec(tasklist)",
       "Exec(tail)",
-      "Exec(git commit)"
+      "Exec(git commit)",
+      "Exec(git status)",
+      "Exec(sed)",
+      "Exec(\"C:\\tools\\arduino-cli\\arduino-cli.exe\" compile)",
+      "Exec(\"C:\\tools\\arduino-cli\\arduino-cli.exe\" board)",
+      "Exec(pnputil)",
+      "Exec(C:/tools/arduino-cli/arduino-cli.exe compile)",
+      "Exec(sleep)",
+      "Exec(head)",
+      "Exec(powershell)",
+      "Exec(seq)"
     ]
   }
 }

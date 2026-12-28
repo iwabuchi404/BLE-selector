@@ -48,6 +48,9 @@ struct InputDev {
 };
 
 static InputDev inputs[3];  // POP / MT750S / KB
+// All three HID report types share the PC notification queue. Reserve before
+// notify: TX_COMPLETE may run before notify returns to loop().
+static volatile bool pc_notify_ready = true;
 static uint16_t periph_conn_handle = BLE_CONN_HANDLE_INVALID;
 
 // =========================================================================
@@ -210,8 +213,28 @@ static int8_t   last_sent_mse_pan = 0;
 static bool     last_sent_mse_set = false;
 static volatile uint32_t last_hid_rx_ms = 0;  // 直近のHID入力時刻（E-Ink FULL延期判定用）
 
+// Five-second histograms: <=8, <=16, <=32, <=64, >64 ms.
+static uint32_t mouse_rx_bins[3][5], mouse_tx_bins[5], mouse_prev_us[3];
+static uint32_t mouse_tx_max_us, mouse_backlog_max, mouse_tx_good, mouse_tx_bad;
+// Cumulative motion after HID decode and after successful PC notification.
+struct MotionTotals {
+  int32_t x, y;
+  uint32_t abs_x, abs_y;
+  void add(int16_t dx, int16_t dy) {
+    x += dx; y += dy;
+    abs_x += abs((int)dx); abs_y += abs((int)dy);
+  }
+};
+static MotionTotals motion_in{}, motion_out{};
+static unsigned timeBin(uint32_t us)
+{
+  return us <= 8000 ? 0 : us <= 16000 ? 1 : us <= 32000 ? 2 : us <= 64000 ? 3 : 4;
+}
+
 static void rqEnqueueAccum(int16_t x, int16_t y, int16_t wheel, int16_t pan, uint8_t buttons)
 {
+  taskENTER_CRITICAL();
+  motion_in.add(x, y);
   pending_x += x;
   pending_y += y;
   pending_wheel += wheel;
@@ -220,6 +243,7 @@ static void rqEnqueueAccum(int16_t x, int16_t y, int16_t wheel, int16_t pan, uin
   if (rq_valid) rq_overwritten++;
   rq_valid = true;
   rq_enqueue_count++;
+  taskEXIT_CRITICAL();
   last_hid_rx_ms = millis();
 }
 
@@ -1840,6 +1864,9 @@ void ble_event_callback(ble_evt_t* evt)
   uint16_t evt_id = evt->header.evt_id;
 
   // 入力リンク宛のGATTCイベントは汎用HOGPが処理する
+  if (evt->header.evt_id == BLE_GATTS_EVT_HVN_TX_COMPLETE &&
+      evt->evt.gatts_evt.conn_handle == periph_conn_handle)
+    pc_notify_ready = true;
   if (hogpHandleEvent(evt)) return;
 
   switch (evt_id)
@@ -2043,6 +2070,7 @@ void periph_connect_callback(uint16_t conn_handle)
   {
     pc_selected = idx;  // 接続してきたbond済みPCを自動選択
   }
+  pc_notify_ready = true;
   periph_conn_handle = conn_handle;
   Serial.printf("Output: PC connected (bond idx=%d)\n", idx);
   // 広告側PPP(7.5ms)が無視され15msで張られるケースがあるため、
@@ -2114,6 +2142,10 @@ void onHidReport(uint8_t slot, const HidDecoded* d)
   if (!dev->enabled) return;   // OFF中は中継しない
   if (d->has_mouse)
   {
+    uint32_t now = micros();
+    uint32_t gap = now - mouse_prev_us[slot];
+    if (mouse_prev_us[slot]) mouse_rx_bins[slot][timeBin(gap)]++;
+    mouse_prev_us[slot] = now;
     dev->mse_buttons = d->buttons;
     rqEnqueueAccum(d->x, d->y, d->wheel, d->pan, mergedButtons());
   }
@@ -2731,8 +2763,13 @@ void loop()
   // 送信失敗時は減算せずリトライする（欠落ゼロ）。
   // 間引きなし：pendingがあれば毎loop送出し、notifyキュー満杯時は
   // mouseReport()がfalseを返すので蓄積値は失われず次回に回る
-  if (rq_valid && periph_conn_handle != BLE_CONN_HANDLE_INVALID)
+  static bool yield_mouse_turn = false;
+  bool other_turn = yield_mouse_turn && (kb_fifo_count || cons_count);
+  if (pc_notify_ready) yield_mouse_turn = false;
+  if (!other_turn && pc_notify_ready && rq_valid && periph_conn_handle != BLE_CONN_HANDLE_INVALID)
   {
+    taskENTER_CRITICAL();
+    uint32_t generation = rq_enqueue_count;
     int8_t tx_x = (int8_t)(pending_x > 127 ? 127 : (pending_x < -128 ? -128 : pending_x));
     int8_t tx_y = (int8_t)(pending_y > 127 ? 127 : (pending_y < -128 ? -128 : pending_y));
     int8_t tx_wheel = 0;
@@ -2753,25 +2790,40 @@ void loop()
     r.wheel = tx_wheel;
     r.pan = tx_pan;
 
-    if (outputHid.mouseReport(&r))
+    taskEXIT_CRITICAL();
+    pc_notify_ready = false;
+    uint32_t start = micros();
+    bool sent = outputHid.mouseReport(&r);
+    uint32_t elapsed = micros() - start;
+    mouse_tx_bins[timeBin(elapsed)]++;
+    if (elapsed > mouse_tx_max_us) mouse_tx_max_us = elapsed;
+    if (sent) mouse_tx_good++; else mouse_tx_bad++;
+    if (sent)
     {
       periph_tx_ok++;
+      yield_mouse_turn = true;
+      taskENTER_CRITICAL();
+      motion_out.add(tx_x, tx_y);
       pending_x -= tx_x;
       pending_y -= tx_y;
       pending_wheel -= tx_wheel;
       pending_pan -= tx_pan;
-      if (pending_x == 0 && pending_y == 0 && pending_wheel == 0 && pending_pan == 0) rq_valid = false;
+      uint32_t rest = max(abs(pending_x), abs(pending_y));
+      if (rest > mouse_backlog_max) mouse_backlog_max = rest;
+      if (pending_x == 0 && pending_y == 0 && pending_wheel == 0 && pending_pan == 0 && generation == rq_enqueue_count) rq_valid = false;
+      taskEXIT_CRITICAL();
     }
     else
     {
       periph_tx_fail++;
+      pc_notify_ready = true;
       tx_fail_mouse++;
       // 減算せず次loopでリトライ（欠落させない）
     }
   }
 
   // keyboard FIFO → PC（先頭から順に送信。成功でpop、失敗は保持リトライ）
-  if (kb_fifo_count > 0 && periph_conn_handle != BLE_CONN_HANDLE_INVALID)
+  if (pc_notify_ready && kb_fifo_count > 0 && periph_conn_handle != BLE_CONN_HANDLE_INVALID)
   {
     KbReport* r = &kb_fifo[kb_fifo_head];
     bool dup = last_sent_kb_set &&
@@ -2788,6 +2840,7 @@ void loop()
       hid_keyboard_report_t kr = {};
       kr.modifier = r->mod;
       memcpy(kr.keycode, r->keys, 6);
+      pc_notify_ready = false;
       if (outputHid.keyboardReport(&kr))
       {
         periph_tx_ok++;
@@ -2800,13 +2853,14 @@ void loop()
       else
       {
         periph_tx_fail++;
+        pc_notify_ready = true;
         tx_fail_kb++;
       }
     }
   }
 
   // consumer FIFO → PC（成功まで保持）
-  if (cons_count > 0 && periph_conn_handle != BLE_CONN_HANDLE_INVALID)
+  if (pc_notify_ready && cons_count > 0 && periph_conn_handle != BLE_CONN_HANDLE_INVALID)
   {
     uint16_t u = cons_fifo[cons_head];
     bool dup = (u == last_sent_usage);
@@ -2818,6 +2872,7 @@ void loop()
     }
     else
     {
+      pc_notify_ready = false;
       if (outputHid.consumerReport(u))
       {
         periph_tx_ok++;
@@ -2828,6 +2883,7 @@ void loop()
       else
       {
         periph_tx_fail++;
+        pc_notify_ready = true;
         tx_fail_consumer++;
       }
     }
@@ -2881,6 +2937,23 @@ void loop()
   if (millis() - last_stats >= 5000)
   {
     last_stats = millis();
+    uint32_t bins[3][5];
+    taskENTER_CRITICAL();
+    MotionTotals mi = motion_in, mo = motion_out;
+    int32_t px = pending_x, py = pending_y;
+    memcpy(bins, mouse_rx_bins, sizeof(bins));
+    memset(mouse_rx_bins, 0, sizeof(mouse_rx_bins));
+    taskEXIT_CRITICAL();
+    Serial.printf("MOTION ms=%lu in=%ld,%ld abs=%lu,%lu out=%ld,%ld abs=%lu,%lu pending=%ld,%ld\n",
+                  millis(), mi.x, mi.y, mi.abs_x, mi.abs_y, mo.x, mo.y, mo.abs_x, mo.abs_y, px, py);
+    for (unsigned i = 0; i < 3; i++)
+      if (inputs[i].conn_handle != BLE_CONN_HANDLE_INVALID)
+        Serial.printf("MOUSE_RX slot=%u bins=%lu,%lu,%lu,%lu,%lu\n", i, bins[i][0], bins[i][1], bins[i][2], bins[i][3], bins[i][4]);
+    Serial.printf("MOUSE_TX ok=%lu fail=%lu bins=%lu,%lu,%lu,%lu,%lu max_us=%lu rest_max=%lu\n",
+                  mouse_tx_good, mouse_tx_bad, mouse_tx_bins[0], mouse_tx_bins[1], mouse_tx_bins[2],
+                  mouse_tx_bins[3], mouse_tx_bins[4], mouse_tx_max_us, mouse_backlog_max);
+    memset(mouse_tx_bins, 0, sizeof(mouse_tx_bins));
+    mouse_tx_good = mouse_tx_bad = mouse_tx_max_us = mouse_backlog_max = 0;
     static uint32_t prev_loop_count = 0;
     uint32_t lc = loop_count;
     Serial.printf("Stats: rx=%lu/%lu/%lu enq=%lu dup=%lu TX_OK=%lu FAIL=%lu(m=%lu/k=%lu/c=%lu) PC=%s ADV=%lu HID=%lu loop/s=%lu\n",
